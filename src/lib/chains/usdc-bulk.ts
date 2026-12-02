@@ -229,7 +229,7 @@ export function assertDisperseEtherRequest(batch: UsdcBatch, req: Prepared): voi
   }
 }
 export function disperseEtherGasBudget(recipients: number): bigint {
-  return 50_000n + 15_000n * BigInt(recipients);
+  return 50_000n + 35_000n * BigInt(recipients);
 }
 export const ethBulkKey = (fingerprint: string) => `hme.eth-bulk.v1:${fingerprint}:eth`;
 

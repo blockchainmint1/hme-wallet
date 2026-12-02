@@ -16,6 +16,6 @@ it("refuses a TSD purchase while EVM swaps are off", () => {
   expect(() => assertTsdMintEvmExecution(true)).not.toThrow();
 });
 it("allows only the reviewed USDC bulk surface", () => {
-  expect([...REVIEWED_EVM_BULK_SURFACES]).toEqual(["desktop-usdc-disperse-token"]);
+  expect([...REVIEWED_EVM_BULK_SURFACES]).toEqual(["desktop-usdc-disperse-token", "desktop-eth-disperse-ether"]);
   expect(() => assertReviewedEvmBulkSurface("desktop-usdt-disperse")).toThrow(/hasn't been reviewed/);
 });
