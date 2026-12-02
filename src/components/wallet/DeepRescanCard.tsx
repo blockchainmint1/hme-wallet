@@ -13,10 +13,14 @@ import { useWallet } from "@/lib/txc/wallet-context";
 import { clearReservations } from "@/lib/txc/spent-outpoints";
 import { DEEP_GAP_CHOICES, DEEP_GAP_MAX, scanAccount } from "@/lib/txc/scan";
 import { formatTxc } from "@/lib/txc/units";
+import { useTxcTokenTotals } from "@/hooks/use-txc-token-balances";
+import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
+import { formatTokenAmount } from "@/lib/txc/tokens";
 
 export function DeepRescanCard({ compact }: { compact?: boolean }) {
   const { root, unlocked } = useWallet();
   const qc = useQueryClient();
+  const fetchTokenTotals = useTxcTokenTotals();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [gap, setGap] = useState<number>(20);
@@ -27,29 +31,42 @@ export function DeepRescanCard({ compact }: { compact?: boolean }) {
     setBusy(true);
     setMsg(null);
     try {
-      // Wipe persisted scan hints for this account across all address kinds.
-      const prefix = "hme.scan-hint.";
-      for (let i = localStorage.length - 1; i >= 0; i--) {
-        const k = localStorage.key(i);
-        if (k?.startsWith(prefix)) localStorage.removeItem(k);
-      }
-      // Also drop any locally set-aside coins so a dropped transaction can't
-      // keep funds out of circulation.
-      clearReservations();
-      // Walk the chosen depth now; the saved scan hint then keeps every
-      // address found inside normal refreshes, so the coins become spendable.
+      // A deep scan ignores old hints and saves fresh ones itself. Only release
+      // locally set-aside coins after a complete scan; a failed lookup must not
+      // change payment state or masquerade as an empty address.
       const snap = await scanAccount(root, unlocked.kind, { deep: true, gap: depth });
+      clearReservations();
       setLastGap(depth);
       await qc.invalidateQueries({ queryKey: ["account"] });
       await qc.invalidateQueries({ queryKey: ["txs"] });
+
+      const addresses = [...snap.external, ...snap.internal].map((a) => a.address);
+      let tsdResult = "TSD could not be read — open the wallet to retry.";
+      try {
+        const totals = await fetchTokenTotals({
+          data: { addresses, propertyIds: [TSD_PROPERTY_ID] },
+        });
+        const units = BigInt(totals[TSD_PROPERTY_ID] ?? "0");
+        tsdResult = `TSD found: ${formatTokenAmount(units, true)} TSD.`;
+        await qc.invalidateQueries({ queryKey: ["txc-token-balances"] });
+        await qc.invalidateQueries({ queryKey: ["txc-token-balances-per-addr"] });
+        await qc.invalidateQueries({ queryKey: ["tsd-balance-usd"] });
+      } catch {
+        // The completed TXC scan is still useful; never print a partial TSD total.
+      }
+
       const last = snap.nextReceiveIndex - 1;
       setMsg(
         `Searched until ${depth} empty addresses in a row. ` +
-          (last >= 0 ? `Last used receive address: #${last}. ` : "No used receive addresses found. ") +
-          `TXC found: ${formatTxc(snap.balanceSats, { withUnit: true })}. Balance and history are refreshing.`,
+          (last >= 0
+            ? `Last used receive address: #${last}. `
+            : "No used receive addresses found. ") +
+          `TXC found: ${formatTxc(snap.balanceSats, { withUnit: true })}. ${tsdResult} Balance and history are refreshing.`,
       );
     } catch {
-      setMsg("Some addresses didn't answer. Nothing changed — try again in a minute.");
+      setMsg(
+        "The TXC service didn't answer every address, so the scan stopped. No empty result was saved — try again in a minute.",
+      );
     } finally {
       setBusy(false);
     }
@@ -63,17 +80,16 @@ export function DeepRescanCard({ compact }: { compact?: boolean }) {
             <RefreshCw className="h-5 w-5" /> Deep rescan (TXC & TSD)
           </CardTitle>
           <CardDescription>
-            Normal refreshes only check the addresses you're actively using. Run a
-            deep rescan if a balance ever looks wrong or you've restored an older
-            backup that used many addresses. It also releases any coins the wallet
-            set aside for a transaction that never confirmed.
+            Normal refreshes only check the addresses you're actively using. Run a deep rescan if a
+            balance ever looks wrong or you've restored an older backup that used many addresses. It
+            also releases any coins the wallet set aside for a transaction that never confirmed.
           </CardDescription>
         </CardHeader>
       )}
       <CardContent className={compact ? "p-0" : undefined}>
         <p className="mb-2 text-xs text-muted-foreground">
-          How far to look: keep searching until this many empty addresses in a row.
-          Store sales (like NectarPay) can leave long runs of empty addresses.
+          How far to look: keep searching until this many empty addresses in a row. Store sales
+          (like NectarPay) can leave long runs of empty addresses.
         </p>
         <div className="mb-3 flex flex-wrap gap-2" role="group" aria-label="Search depth">
           {DEEP_GAP_CHOICES.map((g) => (

@@ -1,5 +1,10 @@
 # Roadmap
 
+## NectarPay TSD deep-rescan recovery (Dec 2)
+- [x] Stop failed TXC address/UTXO lookups and Omni RPC errors from being reported as empty balances; bound request concurrency, show TSD in the rescan result, and cover every token-total/per-address path with regression tests. 864 tests pass; disposable phone-view browser checks verify failed and complete scans.
+- [ ] Real unlocked NectarPay-linked wallet rescan finds the expected TSD — waits on Bobby.
+- [ ] Auditor review before publish and APK/extension rebuilds — waits on auditor/Bobby.
+
 ## Approved Vault audit fixes (Nov 28)
 - [x] Read sibling TXC sends, consolidation/migration, WIF, Seeds, automatic top-up, cash-out and card/Telegram paths; shared transport/journal protects browser TXC sends, card uncertainty retains its existing reservation. Settled records/settings/permissions untouched.
 - [x] Persist uncertain bulk sends before broadcast, reserve inputs, verify local txid, and block retries across reloads until exact lookup succeeds.

@@ -1651,11 +1651,13 @@ function TxcTokens({
               </div>
               <div className="text-right">
                 <p className="text-sm font-semibold">
-                  {balances.isLoading && !balances.data
-                    ? "…"
-                    : hidden
-                      ? maskAmount(amtStr)
-                      : amtStr}
+                  {balances.isError && !balances.data
+                    ? "unavailable"
+                    : balances.isLoading && !balances.data
+                      ? "…"
+                      : hidden
+                        ? maskAmount(amtStr)
+                        : amtStr}
                 </p>
                 {pendingStr ? (
                   <p className="text-xs text-amber-400 inline-flex items-center gap-1">

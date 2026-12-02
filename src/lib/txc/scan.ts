@@ -99,15 +99,14 @@ function writeHint(root: BIP32Interface, kind: AddressKind, extUsed: number, int
 
 /** How many address lookups we allow in flight at once. */
 const BATCH = 8;
+/** Deep scans cover several address types; keep each type at eight total requests. */
+const DEEP_BATCH = 4;
 
 async function isUsed(address: string): Promise<boolean> {
-  try {
-    const stats = await getAddressStats(address);
-    return stats.chain_stats.tx_count > 0 || stats.mempool_stats.tx_count > 0;
-  } catch {
-    // Network error — treat as unused to avoid infinite loops; UI surfaces the error.
-    return false;
-  }
+  // A failed lookup is not an empty address. In particular, a deep rescan must
+  // never turn rate limits or an explorer outage into "no used addresses".
+  const stats = await getAddressStats(address);
+  return stats.chain_stats.tx_count > 0 || stats.mempool_stats.tx_count > 0;
 }
 
 async function scanChain(
@@ -115,6 +114,7 @@ async function scanChain(
   kind: AddressKind,
   change: 0 | 1,
   gapLimit: number = GAP_LIMIT,
+  batchSize: number = BATCH,
 ): Promise<{ all: DerivedAddress[]; firstUnusedIndex: number }> {
   const all: DerivedAddress[] = [];
   let firstUnused = 0;
@@ -124,7 +124,7 @@ async function scanChain(
   // Keep deriving until we hit GAP consecutive unused addresses, but
   // probe a whole batch of indices concurrently on each pass.
   while (gap < GAP) {
-    const batch = Array.from({ length: BATCH }, (_, n) =>
+    const batch = Array.from({ length: batchSize }, (_, n) =>
       deriveAddress(root, kind, change, i + n),
     );
     const used = await Promise.all(batch.map((d) => isUsed(d.address)));
@@ -199,6 +199,7 @@ async function scanSingleKind(
 ): Promise<AccountSnapshot> {
   const recvGap = deepGap(opts);
   const scriptKind = scriptKindOf(kind);
+  const batchSize = opts?.deep ? DEEP_BATCH : BATCH;
   const hint = opts?.deep ? null : readHint(root, kind);
   let ext: { all: DerivedAddress[]; firstUnusedIndex: number };
   let int: { all: DerivedAddress[]; firstUnusedIndex: number };
@@ -209,13 +210,19 @@ async function scanSingleKind(
     ]);
     if (e.overflowed || i.overflowed) {
       // Activity blew past our fast window — fall back to full gap-limit walk.
-      [ext, int] = await Promise.all([scanChain(root, kind, 0, recvGap), scanChain(root, kind, 1)]);
+      [ext, int] = await Promise.all([
+        scanChain(root, kind, 0, recvGap, batchSize),
+        scanChain(root, kind, 1, GAP_LIMIT, batchSize),
+      ]);
     } else {
       ext = e;
       int = i;
     }
   } else {
-    [ext, int] = await Promise.all([scanChain(root, kind, 0, recvGap), scanChain(root, kind, 1)]);
+    [ext, int] = await Promise.all([
+      scanChain(root, kind, 0, recvGap, batchSize),
+      scanChain(root, kind, 1, GAP_LIMIT, batchSize),
+    ]);
   }
   writeHint(root, kind, ext.firstUnusedIndex, int.firstUnusedIndex);
 
@@ -237,7 +244,8 @@ async function scanSingleKind(
         slice.map(async (d) => {
           try {
             return { d, raw: await getAddressUtxos(d.address) };
-          } catch {
+          } catch (error) {
+            if (opts?.deep) throw error;
             return { d, raw: [] as MempoolUtxo[] };
           }
         }),
@@ -272,7 +280,8 @@ async function scanSingleKind(
           slice.map(async (p) => {
             try {
               p.utxo.nonWitnessUtxoHex = await getTxHexCached(p.utxo.txid);
-            } catch {
+            } catch (error) {
+              if (opts?.deep) throw error;
               p.utxo.nonWitnessUtxoHex = undefined;
             }
           }),
@@ -350,43 +359,52 @@ export async function scanAccount(
   const primary = await scanSingleKind(root, kind, opts);
   const others = ALL_DERIVATION_KINDS.filter((k) => k !== kind);
 
-  const extras = await Promise.all(
-    others.map(async (k) => {
-      if (!opts?.deep) {
-        const hint = readHint(root, k);
-        const known = hint ? hint.extUsed + hint.intUsed : 0;
-        if (known === 0) {
-          // Cheap probe window: an unused index 0 does NOT mean the branch is
-          // empty — funds can land at any index (e.g. bridge deposits at /0/4).
-          // Probe the first PROBE_WINDOW receive addresses plus change index 0
-          // in parallel before deciding to skip the branch.
-          const candidates = [
-            ...Array.from({ length: PROBE_WINDOW }, (_, i) => deriveAddress(root, k, 0, i)),
-            deriveAddress(root, k, 1, 0),
-          ];
-          let anyUsed = false;
-          try {
-            const results = await Promise.all(
-              candidates.map(async (d) => {
-                const stats = await getAddressStats(d.address);
-                return stats.chain_stats.tx_count > 0 || stats.mempool_stats.tx_count > 0;
-              }),
-            );
-            anyUsed = results.some(Boolean);
-          } catch {
-            return null;
-          }
-          if (!anyUsed) return null;
+  const scanExtra = async (k: (typeof others)[number]) => {
+    if (!opts?.deep) {
+      const hint = readHint(root, k);
+      const known = hint ? hint.extUsed + hint.intUsed : 0;
+      if (known === 0) {
+        // Cheap probe window: an unused index 0 does NOT mean the branch is
+        // empty — funds can land at any index (e.g. bridge deposits at /0/4).
+        // Probe the first PROBE_WINDOW receive addresses plus change index 0
+        // in parallel before deciding to skip the branch.
+        const candidates = [
+          ...Array.from({ length: PROBE_WINDOW }, (_, i) => deriveAddress(root, k, 0, i)),
+          deriveAddress(root, k, 1, 0),
+        ];
+        let anyUsed = false;
+        try {
+          const results = await Promise.all(
+            candidates.map(async (d) => {
+              const stats = await getAddressStats(d.address);
+              return stats.chain_stats.tx_count > 0 || stats.mempool_stats.tx_count > 0;
+            }),
+          );
+          anyUsed = results.some(Boolean);
+        } catch {
+          return null;
         }
+        if (!anyUsed) return null;
       }
+    }
 
-      try {
-        return { kind: k, snap: await scanSingleKind(root, k, opts) };
-      } catch {
-        return null;
-      }
-    }),
-  );
+    try {
+      return { kind: k, snap: await scanSingleKind(root, k, opts) };
+    } catch (error) {
+      if (opts?.deep) throw error;
+      return null;
+    }
+  };
+
+  // Six deep address walks at once can rate-limit the public explorer, which
+  // used to be misreported as hundreds of empty addresses. Keep normal refresh
+  // behavior unchanged, but walk deep-scan address types one at a time.
+  const extras: Awaited<ReturnType<typeof scanExtra>>[] = [];
+  if (opts?.deep) {
+    for (const k of others) extras.push(await scanExtra(k));
+  } else {
+    extras.push(...(await Promise.all(others.map(scanExtra))));
+  }
 
   const branches: NonNullable<AccountSnapshot["branches"]> = [
     {

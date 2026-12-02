@@ -900,12 +900,14 @@ export function SendPage({
         {isTokenSend && activeToken ? (
           <>
             Available:{" "}
-            {tokenBalances.isLoading || !tokenBalances.data
-              ? "…"
-              : `${formatTokenAmount(
-                  activeTokenBalanceUnits ?? 0n,
-                  activeToken.divisible,
-                )} ${activeToken.symbol}`}
+            {tokenBalances.isError && !tokenBalances.data
+              ? "unavailable"
+              : tokenBalances.isLoading || !tokenBalances.data
+                ? "…"
+                : `${formatTokenAmount(
+                    activeTokenBalanceUnits ?? 0n,
+                    activeToken.divisible,
+                  )} ${activeToken.symbol}`}
             <span className="ml-2 text-xs">(TXC for fee: {formatTxc(totalAvailable)})</span>
           </>
         ) : (

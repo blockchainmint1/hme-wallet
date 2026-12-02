@@ -7,6 +7,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { tokenBalancesPerAddress, tokenTotalsForAddresses } from "./token-balances";
 
 function rpcUrl(): string {
   const url = process.env.TXC_RPC_URL ?? process.env.TXC_RPC_ADDRESS;
@@ -62,15 +63,6 @@ async function rpc<T = unknown>(method: string, params: unknown[]): Promise<T> {
 interface OmniBalance {
   balance: string; // string decimal for divisible tokens; integer string for indivisible
   reserved?: string;
-}
-
-interface OmniAddressBalance {
-  propertyid: number;
-  name?: string;
-  divisible?: boolean;
-  balance: string;
-  reserved?: string;
-  frozen?: string;
 }
 
 interface OmniProperty {
@@ -163,31 +155,15 @@ export const getTxcTokenBalancesForAddresses = createServerFn({ method: "POST" }
       .parse(raw),
   )
   .handler(async ({ data }) => {
-    const totals: Record<number, bigint> = {};
     // Resolve divisibility once per property from the issuance record.
     const divis = new Map<number, boolean>();
     await Promise.all(
       data.propertyIds.map(async (id) => divis.set(id, await propertyDivisible(id))),
     );
     // Prefer omni_getallbalancesforaddress: one call per address returns every token.
-    await Promise.all(
-      data.addresses.map(async (addr) => {
-        try {
-          const rows = await rpc<OmniAddressBalance[]>("omni_getallbalancesforaddress", [addr]);
-          for (const row of rows) {
-            if (!data.propertyIds.includes(row.propertyid)) continue;
-            const units = toUnits(row.balance, divis.get(row.propertyid) ?? true);
-            totals[row.propertyid] = (totals[row.propertyid] ?? 0n) + units;
-          }
-        } catch {
-          // silently skip addresses the node has no history for
-        }
-      }),
+    return tokenTotalsForAddresses(data.addresses, data.propertyIds, divis, async (address) =>
+      rpc("omni_getallbalancesforaddress", [address]),
     );
-    // Emit as strings so the wire is JSON-safe.
-    const out: Record<number, string> = {};
-    for (const id of data.propertyIds) out[id] = (totals[id] ?? 0n).toString();
-    return out;
   });
 
 
@@ -208,38 +184,14 @@ export const getTxcTokenBalancesPerAddress = createServerFn({ method: "POST" })
       .parse(raw),
   )
   .handler(async ({ data }) => {
-    const out: Record<string, Record<number, string>> = {};
     const divis = new Map<number, boolean>();
     await Promise.all(
       data.propertyIds.map(async (id) => divis.set(id, await propertyDivisible(id))),
     );
-    await Promise.all(
-      data.addresses.map(async (addr) => {
-        const perProp: Record<number, bigint> = {};
-        try {
-          const rows = await rpc<OmniAddressBalance[]>("omni_getallbalancesforaddress", [addr]);
-          for (const row of rows) {
-            if (!data.propertyIds.includes(row.propertyid)) continue;
-            perProp[row.propertyid] = toUnits(row.balance, divis.get(row.propertyid) ?? true);
-          }
-        } catch {
-          // address unknown to node → zero
-        }
-        const asStr: Record<number, string> = {};
-        for (const id of data.propertyIds) asStr[id] = (perProp[id] ?? 0n).toString();
-        out[addr] = asStr;
-      }),
+    return tokenBalancesPerAddress(data.addresses, data.propertyIds, divis, async (address) =>
+      rpc("omni_getallbalancesforaddress", [address]),
     );
-    return out;
   });
-
-
-function toUnits(raw: string, divisible: boolean): bigint {
-  if (!divisible) return BigInt(raw);
-  const [whole, frac = ""] = raw.split(".");
-  const padded = (frac + "00000000").slice(0, 8);
-  return BigInt(whole) * 100000000n + BigInt(padded);
-}
 
 
 interface OmniTx {
