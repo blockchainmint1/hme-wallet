@@ -114,19 +114,21 @@ async function scanChain(
   root: BIP32Interface,
   kind: AddressKind,
   change: 0 | 1,
+  gapLimit: number = GAP_LIMIT,
 ): Promise<{ all: DerivedAddress[]; firstUnusedIndex: number }> {
   const all: DerivedAddress[] = [];
   let firstUnused = 0;
   let gap = 0;
   let i = 0;
-  // Keep deriving until we hit GAP_LIMIT consecutive unused addresses, but
+  const GAP = gapLimit;
+  // Keep deriving until we hit GAP consecutive unused addresses, but
   // probe a whole batch of indices concurrently on each pass.
-  while (gap < GAP_LIMIT) {
+  while (gap < GAP) {
     const batch = Array.from({ length: BATCH }, (_, n) =>
       deriveAddress(root, kind, change, i + n),
     );
     const used = await Promise.all(batch.map((d) => isUsed(d.address)));
-    for (let n = 0; n < batch.length && gap < GAP_LIMIT; n++) {
+    for (let n = 0; n < batch.length && gap < GAP; n++) {
       all.push(batch[n]);
       if (used[n]) {
         firstUnused = i + n + 1;
@@ -178,11 +180,24 @@ async function scanChainFast(
 }
 
 
+/** Deep-rescan search depths a member can pick (empty receive addresses in a row). */
+export const DEEP_GAP_CHOICES = [20, 50, 100, 500] as const;
+/** Upper bound for "keep going" so one scan can't run unbounded. */
+export const DEEP_GAP_MAX = 2000;
+
+/** Receive-chain gap for a scan: only a deep scan may widen it, clamped to 20..DEEP_GAP_MAX. */
+export function deepGap(opts?: { deep?: boolean; gap?: number }): number {
+  const g = opts?.gap;
+  if (!opts?.deep || g === undefined || !Number.isInteger(g)) return GAP_LIMIT;
+  return Math.min(DEEP_GAP_MAX, Math.max(GAP_LIMIT, g));
+}
+
 async function scanSingleKind(
   root: BIP32Interface,
   kind: AddressKind,
-  opts?: { deep?: boolean },
+  opts?: { deep?: boolean; gap?: number },
 ): Promise<AccountSnapshot> {
+  const recvGap = deepGap(opts);
   const scriptKind = scriptKindOf(kind);
   const hint = opts?.deep ? null : readHint(root, kind);
   let ext: { all: DerivedAddress[]; firstUnusedIndex: number };
@@ -194,13 +209,13 @@ async function scanSingleKind(
     ]);
     if (e.overflowed || i.overflowed) {
       // Activity blew past our fast window — fall back to full gap-limit walk.
-      [ext, int] = await Promise.all([scanChain(root, kind, 0), scanChain(root, kind, 1)]);
+      [ext, int] = await Promise.all([scanChain(root, kind, 0, recvGap), scanChain(root, kind, 1)]);
     } else {
       ext = e;
       int = i;
     }
   } else {
-    [ext, int] = await Promise.all([scanChain(root, kind, 0), scanChain(root, kind, 1)]);
+    [ext, int] = await Promise.all([scanChain(root, kind, 0, recvGap), scanChain(root, kind, 1)]);
   }
   writeHint(root, kind, ext.firstUnusedIndex, int.firstUnusedIndex);
 
@@ -330,7 +345,7 @@ async function scanSingleKind(
 export async function scanAccount(
   root: BIP32Interface,
   kind: AddressKind,
-  opts?: { deep?: boolean },
+  opts?: { deep?: boolean; gap?: number },
 ): Promise<AccountSnapshot> {
   const primary = await scanSingleKind(root, kind, opts);
   const others = ALL_DERIVATION_KINDS.filter((k) => k !== kind);

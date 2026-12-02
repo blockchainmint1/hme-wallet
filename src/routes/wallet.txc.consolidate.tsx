@@ -6,12 +6,12 @@
  * screen chains one Simple Send per holder address into your main receive
  * address, funding any holder that has no TXC to pay its own fee first.
  */
+import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { useMemo, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { payments } from "bitcoinjs-lib";
-import { useServerFn } from "@tanstack/react-start";
 import { AlertTriangle, ExternalLink, Layers } from "lucide-react";
 
 import { useWallet } from "@/lib/txc/wallet-context";
@@ -173,7 +173,7 @@ function ConsolidatePage() {
       .filter((d): d is typeof d & { kind: DerivationKind } => d.kind !== null);
   }, [account.data]);
 
-  const fetchPerAddr = useServerFn(getTxcTokenBalancesPerAddress);
+  const fetchPerAddr = useTxcTokenPerAddress();
   const perAddr = useQuery({
     queryKey: [
       "txc-token-balances-per-addr",

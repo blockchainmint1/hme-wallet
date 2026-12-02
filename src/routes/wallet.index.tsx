@@ -1,3 +1,4 @@
+import { useTxcTokenTotals } from "@/hooks/use-txc-token-balances";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -42,7 +43,7 @@ import { useEnabledTxcTokens, formatTokenAmount } from "@/lib/txc/tokens";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
 import { useTxcTokenProps } from "@/lib/txc/token-props";
 import { useTokenHolderTopUp } from "@/lib/txc/topup";
-import { getTxcTokenBalancesForAddresses, getOmniTxValidity } from "@/lib/txc/tokens.functions";
+import { getOmniTxValidity } from "@/lib/txc/tokens.functions";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { AlertTriangle, ArrowDown, ArrowUp, ArrowLeftRight, ChevronLeft, ChevronRight, RefreshCw, Send, QrCode, Eye, Trash2, Lock, Key, Loader2 } from "lucide-react";
@@ -1418,7 +1419,7 @@ function BottomActions({ chain }: { chain: ChainId }) {
  * value. Returns null while the balance hasn't loaded yet.
  */
 function useTsdBalanceUsd(addresses: string[]): number | null {
-  const fetchBalances = useServerFn(getTxcTokenBalancesForAddresses);
+  const fetchBalances = useTxcTokenTotals();
   const key = addresses.slice().sort().join(",");
   const balances = useQuery({
     queryKey: ["tsd-balance-usd", key],
@@ -1560,7 +1561,7 @@ function TxcTokens({
 }) {
   const localTokens = useEnabledTxcTokens();
   const { resolved: tokens } = useTxcTokenProps(localTokens);
-  const fetchBalances = useServerFn(getTxcTokenBalancesForAddresses);
+  const fetchBalances = useTxcTokenTotals();
   const [hidden] = useHideBalances();
   const enabled = addresses.length > 0 && tokens.length > 0;
   const pendingKey = pendingIn

@@ -11,9 +11,9 @@
  * open and idle, any token-holding address below the reserve gets topped up
  * quietly in the background, so the payment itself is a single broadcast.
  */
+import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import type { BIP32Interface } from "bip32";
 import type { AccountSnapshot } from "./scan";
 import { buildAndSignTx, DUST_SATS } from "./wallet";
@@ -192,7 +192,7 @@ export function useTokenHolderTopUp({
   enabled = true,
   onFunded,
 }: UseTokenHolderTopUpArgs): void {
-  const fetchPerAddr = useServerFn(getTxcTokenBalancesPerAddress);
+  const fetchPerAddr = useTxcTokenPerAddress();
   const running = useRef(false);
 
   const addresses = [

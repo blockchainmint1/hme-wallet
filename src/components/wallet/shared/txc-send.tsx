@@ -1,3 +1,4 @@
+import { useTxcTokenTotals, useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { TxcPendingPayments } from "@/components/wallet/TxcCheckAgain";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -85,10 +86,6 @@ import { CashoutOrderTracker } from "@/components/wallet/CashoutOrderTracker";
 import { broadcastRecordedCashout } from "@/lib/cashout/cashout-history";
 import { TSD_PROPERTY_ID, formatUsd, payoutFor } from "@/lib/cashout/tsd";
 
-import {
-  getTxcTokenBalancesForAddresses,
-  getTxcTokenBalancesPerAddress,
-} from "@/lib/txc/tokens.functions";
 
 function isValidTxcAddress(addr: string): boolean {
   try {
@@ -374,7 +371,7 @@ export function SendPage({
   const amountSats = useMemo(() => txcToSats(amount || "0"), [amount]);
 
   // Token balance across the whole HD account.
-  const fetchTokenBalances = useServerFn(getTxcTokenBalancesForAddresses);
+  const fetchTokenBalances = useTxcTokenTotals();
   const ownAddresses = useMemo(
     () => [
       ...(account.data?.external.map((a) => a.address) ?? []),
@@ -406,7 +403,7 @@ export function SendPage({
   // Per-address balances — needed so Omni sends can pick UTXOs from the
   // specific HD address that actually holds the token (Omni "sending address"
   // is derived from the first input's script).
-  const fetchTokenBalancesPerAddr = useServerFn(getTxcTokenBalancesPerAddress);
+  const fetchTokenBalancesPerAddr = useTxcTokenPerAddress();
   const perAddrTokenBalances = useQuery({
     queryKey: [
       "txc-token-balances-per-addr",

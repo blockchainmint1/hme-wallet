@@ -1,3 +1,4 @@
+import { useTxcTokenTotals, useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
@@ -43,9 +44,7 @@ import {
 import { evmExplorerUrl, moveBackBlockReason, utxoExplorerUrl } from "@/lib/seeds/pocket-view";
 import {
   getOmniTxValidity,
-  getTxcTokenBalancesForAddresses,
-  getTxcTokenBalancesPerAddress,
-} from "@/lib/txc/tokens.functions";
+  } from "@/lib/txc/tokens.functions";
 import { movePocketTsd } from "@/lib/seeds/pocket-tsd";
 import { explorerTxUrl } from "@/lib/txc/mempool";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
@@ -138,8 +137,8 @@ interface Pocket {
 function PocketView({ pocket }: { pocket: Pocket }) {
   const link = pocket.record;
   const { unlocked } = useWallet();
-  const fetchTokens = useServerFn(getTxcTokenBalancesForAddresses);
-  const fetchPerAddress = useServerFn(getTxcTokenBalancesPerAddress);
+  const fetchTokens = useTxcTokenTotals();
+  const fetchPerAddress = useTxcTokenPerAddress();
   const fetchValidity = useServerFn(getOmniTxValidity);
   const [tsdConfirm, setTsdConfirm] = useState(false);
   const [tsdSent, setTsdSent] = useState<

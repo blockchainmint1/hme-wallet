@@ -1,3 +1,4 @@
+import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -21,7 +22,7 @@ import { formatTxc } from "@/lib/txc/units";
 import { rootFingerprintHex } from "@/lib/txc/fingerprint";
 import { useEnabledTxcTokens, formatTokenAmount } from "@/lib/txc/tokens";
 import { useTxcTokenProps } from "@/lib/txc/token-props";
-import { getTxcTokenBalancesPerAddress, getOmniTxValidity } from "@/lib/txc/tokens.functions";
+import { getOmniTxValidity } from "@/lib/txc/tokens.functions";
 import { friendlyBroadcastError } from "@/lib/broadcast-error";
 import { confirmWithBiometric } from "@/lib/native/biometric";
 import {
@@ -175,13 +176,13 @@ function RegularBulkSend() {
         .filter((d): d is typeof d & { kind: DerivationKind } => d.kind !== null),
     [account.data],
   );
-  const fetchPerAddr = useServerFn(getTxcTokenBalancesPerAddress);
+  const fetchPerAddr = useTxcTokenPerAddress();
   const perAddr = useQuery({
     queryKey: ["txc-token-balances-per-addr", addrs.map((a) => a.address).join(","), token?.id],
     enabled: !!token && addrs.length > 0,
     queryFn: () =>
       fetchPerAddr({
-        data: { addresses: addrs.slice(0, 200).map((a) => a.address), propertyIds: [token!.id] },
+        data: { addresses: addrs.map((a) => a.address), propertyIds: [token!.id] },
       }),
     staleTime: 30_000,
   });

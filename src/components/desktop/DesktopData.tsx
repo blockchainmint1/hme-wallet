@@ -1,3 +1,4 @@
+import { useTxcTokenTotals } from "@/hooks/use-txc-token-balances";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -170,7 +171,7 @@ function useDesktopBalances() {
     () => [...(txcAccount.data?.external ?? []), ...(txcAccount.data?.internal ?? [])].map((a) => a.address),
     [txcAccount.data],
   );
-  const fetchTokenBalances = useServerFn(getTxcTokenBalancesForAddresses);
+  const fetchTokenBalances = useTxcTokenTotals();
   const tsdBalance = useQuery({
     queryKey: ["tsd-balance-usd", txcAddresses.slice().sort().join(",")],
     enabled: txcAddresses.length > 0,
