@@ -74,7 +74,7 @@ describe("Pairing with the Ethereum account key", () => {
 
 describe("Round-up plan", () => {
   const tokenGas = () => 65_000n;
-  it("sends every token then the leftover ETH to #0, and flags holders without fee money", () => {
+  it("sends only stablecoins to #0 (never ETH), and flags holders without fee money", () => {
     const plan = planRoundup({
       chain: "eth", destination: ADDR0, fees, tokenGas,
       addresses: [
@@ -86,16 +86,15 @@ describe("Round-up plan", () => {
     });
     expect(plan.needsGas).toEqual([expect.objectContaining({ index: 1, needed: 65_000n * GWEI })]);
     const items = plan.batches.flat();
-    expect(items.map((i) => [i.index, i.kind, i.nonce])).toEqual([[2, "erc20-transfer", 3], [2, "native-transfer", 4], [3, "native-transfer", 0]]);
-    const native2 = items[1]!;
-    expect(native2.kind === "native-transfer" && native2.value).toBe(ETH / 100n - 65_000n * GWEI - 21_000n * GWEI);
+    expect(items.map((i) => [i.index, i.kind, i.nonce])).toEqual([[2, "erc20-transfer", 3]]);
+    expect(items.some((i) => i.kind === "native-transfer")).toBe(false);
     expect(items.some((i) => i.index === 0)).toBe(false);
   });
   it("never splits an address across batches and keeps each batch at 25 or fewer", () => {
-    const many = Array.from({ length: 12 }, (_, k) => addr(k + 1, ETH, { [USDC]: 1n, [USDT]: 1n }));
+    const many = Array.from({ length: 13 }, (_, k) => addr(k + 1, ETH, { [USDC]: 1n, [USDT]: 1n }));
     const plan = planRoundup({ chain: "eth", destination: ADDR0, fees, tokenGas, addresses: many });
-    expect(plan.batches.map((b) => b.length)).toEqual([24, 12]);
-    for (const b of plan.batches) expect(new Set(b.map((i) => i.index)).size * 3).toBe(b.length);
+    expect(plan.batches.map((b) => b.length)).toEqual([24, 2]);
+    for (const b of plan.batches) expect(new Set(b.map((i) => i.index)).size * 2).toBe(b.length);
   });
   it("splits when a batch's fees would pass 5x Vault's 0.02 ETH ceiling", () => {
     const high: Fees = { maxFeePerGas: 300n * GWEI, maxPriorityFeePerGas: GWEI };
@@ -124,15 +123,15 @@ describe("Batch request and Vault reply", () => {
     expect(r.items.every((i: { to: string }) => i.to === ADDR0)).toBe(true);
   });
   it("accepts the genuine signed batch", async () => {
-    await expect(verifySweepBatchReply(await reply(), request)).resolves.toHaveLength(4);
+    await expect(verifySweepBatchReply(await reply(), request)).resolves.toHaveLength(2);
   });
   it("refuses a reply for a different request", async () => {
     await expect(verifySweepBatchReply(await reply(undefined, keccak256(stringToBytes(request + " "))), request)).rejects.toThrow(/different request/);
   });
   it("refuses reordered or altered transactions", async () => {
-    await expect(verifySweepBatchReply(await reply((s) => [s[1]!, s[0]!, s[2]!, s[3]!]), request)).rejects.toThrow();
+    await expect(verifySweepBatchReply(await reply((s) => [s[1]!, s[0]!]), request)).rejects.toThrow();
     const bad = await signItem({ ...intents[0]!, amount: "1" } as never, 1);
-    await expect(verifySweepBatchReply(await reply((s) => [bad, s[1]!, s[2]!, s[3]!]), request)).rejects.toThrow();
+    await expect(verifySweepBatchReply(await reply((s) => [bad, s[1]!]), request)).rejects.toThrow();
   });
   it("refuses a sender that isn't this Vault's address at that path", () => {
     const item = { ...plan.batches[0]![0]!, from: key(5).address as Address };

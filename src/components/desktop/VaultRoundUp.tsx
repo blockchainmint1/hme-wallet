@@ -239,7 +239,7 @@ export function VaultRoundUp({ profileId, onBuy }: {
         <div className="min-w-0 flex-1 basis-64">
           <h3 className="text-lg font-semibold">Round up stablecoins to TSD</h3>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-            Finds USDC, USDT, PYUSD and ETH on every address of this Vault (including store sale addresses), brings it to
+            Finds USDC, USDT and PYUSD on every address of this Vault (including store sale addresses), brings it to
             address #0 in batches your Vault signs at once, then buys TSD from #0. Checks until {ROUNDUP_GAP} unused addresses in a row.
           </p>
         </div>

@@ -113,7 +113,7 @@ function bytesToHex(bytes: Uint8Array): string {
 export function evmClient(id: EvmChainId): PublicClient {
   return createPublicClient({
     chain: EVM_CHAINS[id].viemChain,
-    transport: http(`/api/evm/${id}`, { batch: true }),
+    transport: http(`/api/evm/${id}`, { batch: { batchSize: 40 } }),
   });
 }
 

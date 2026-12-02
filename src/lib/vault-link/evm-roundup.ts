@@ -127,7 +127,6 @@ export function planRoundup(args: {
   const groups: RoundupItem[][] = [];
   const needsGas: GasNeed[] = [];
   const skipped: RoundupSkip[] = [];
-  const nativeFee = itemFee(NATIVE_GAS, fees);
 
   for (const a of [...args.addresses].sort((x, y) => x.index - y.index)) {
     if (getAddress(a.address) === destination) continue;
@@ -157,11 +156,7 @@ export function planRoundup(args: {
     for (const t of tokenItems) {
       items.push({ kind: "erc20-transfer", index: a.index, path: a.path, from: getAddress(a.address), token: t.token, amount: t.amount, nonce: nonce++, gas: t.gas });
     }
-    // Leftover ETH goes last ("everything minus the fees"), only when it's worth more than its own fee.
-    const rest = a.native - tokenFees - nativeFee;
-    if (rest > nativeFee && nativeFee <= ceiling) {
-      items.push({ kind: "native-transfer", index: a.index, path: a.path, from: getAddress(a.address), value: rest, nonce: nonce++, gas: NATIVE_GAS });
-    }
+    // Stablecoins only: leftover ETH stays put (it pays each address's own fees).
     if (items.length) groups.push(items);
   }
 
