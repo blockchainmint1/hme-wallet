@@ -60,6 +60,8 @@ export interface DelegateManifest {
   manifestUrl: string;
   /** The member revoked this site from this pocket before; linking again reuses it (access only). */
   reusesRevoked?: boolean;
+  /** Masked name of the account signed in on the site (e.g. "b***@gmail.com"); needed to move a link. */
+  accountLabel?: string;
   /** This wallet already has a link to the same site on the same pocket; submitting replaces it. */
   replaces?: { linkId: string; mode: DelegateMode; addedExtraChains: ExtraChain[] };
 }
@@ -196,6 +198,7 @@ export function validateDelegate(
     // revoked pocket is "Give access" only.
     modes,
     ...(reusesRevoked ? { reusesRevoked: true } : {}),
+    ...(cleanAccountLabel(raw["account_label"]) ? { accountLabel: cleanAccountLabel(raw["account_label"])! } : {}),
     ...(prior
       ? {
           replaces: {
@@ -245,9 +248,27 @@ function hexOf(b: Uint8Array): string {
 /** Signed line that asks the site to end this wallet's link with any other account there. */
 export const MOVE_LINK_LINE = "End this wallet's link with any other account on this site and link it to this one.";
 
+/** A short, single-line, printable masked account name from the site, or null. */
+export function cleanAccountLabel(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return t && t.length <= 64 && /^[\x21-\x7e]+(?: [\x21-\x7e]+)*$/.test(t) ? t : null;
+}
+
+/** Seeds refused because the wallet is linked to another account; carries that account's masked name if sent. */
+export class LinkedElsewhereError extends Error {
+  constructor(message: string, readonly linkedAccount: string | null) { super(message); }
+}
+
 /** Seeds' refusal when the wallet is still linked to a different Seeds account. */
 export function isLinkedElsewhereError(msg: string): boolean {
   return msg === "wallet_linked_elsewhere" || /already linked to another seeds account/i.test(msg);
+}
+
+function requireMoveTo(v: string | undefined): string {
+  const t = cleanAccountLabel(v);
+  if (!t) throw new Error("This site doesn't show which account the link would move to, so the wallet won't move it. Nothing was linked.");
+  return t;
 }
 
 export function buildDelegateMessage(args: {
@@ -256,6 +277,8 @@ export function buildDelegateMessage(args: {
   paths: string[];
   mode: DelegateMode;
   payloadSha256: string;
+  /** Masked target account; required with moveLink and signed as "Move-To:". */
+  moveTo?: string;
   /** Member confirmed moving this wallet's link away from another account on the site. */
   moveLink?: boolean;
 }): string {
@@ -271,7 +294,7 @@ export function buildDelegateMessage(args: {
     `Mode: ${args.mode}`,
     `Paths: ${args.paths.join(",")}`,
     `Payload-SHA256: ${args.payloadSha256}`,
-    ...(args.moveLink ? [`Move-Link: ${MOVE_LINK_LINE}`] : []),
+    ...(args.moveLink ? [`Move-Link: ${MOVE_LINK_LINE}`, `Move-To: ${requireMoveTo(args.moveTo)}`] : []),
     "",
     last,
   ].join("\n");
@@ -362,6 +385,7 @@ export async function submitDelegate(args: {
     mode,
     payloadSha256: payloadSha,
     moveLink,
+    moveTo: manifest.accountLabel,
   });
   const signed = await signMessageWithSeed({ mnemonic, passphrase, kind: "bip44", change: 0, index: 0, message });
 
@@ -385,7 +409,11 @@ export async function submitDelegate(args: {
     }),
   });
   const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!res.ok) throw new Error((body?.["error"] as string) ?? (body?.["message"] as string) ?? `Link failed (${res.status})`);
+  if (!res.ok) {
+    const msg = (body?.["error"] as string) ?? (body?.["message"] as string) ?? `Link failed (${res.status})`;
+    if (isLinkedElsewhereError(msg)) throw new LinkedElsewhereError(msg, cleanAccountLabel(body?.["linked_account"]));
+    throw new Error(msg);
+  }
   const linkId = String(body?.["link_id"] ?? manifest.token);
   const record: DelegateLinkRecord = {
     linkId,

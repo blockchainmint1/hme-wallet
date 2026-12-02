@@ -11,6 +11,7 @@ import { useWallet } from "@/lib/txc/wallet-context";
 import {
   fetchDelegateManifest,
   isLinkedElsewhereError,
+  LinkedElsewhereError,
   submitDelegate,
   type DelegateManifest,
   type DelegateMode,
@@ -46,6 +47,7 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
   const allowed = useExchangeFeaturesAllowed();
   const [manifest, setManifest] = useState<DelegateManifest | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [linkedAccount, setLinkedAccount] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mode, setMode] = useState<DelegateMode | null>(null);
   const [ack, setAck] = useState(false);
@@ -97,6 +99,7 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
         rec = await submitDelegate({ manifest, mode, mnemonic: unlocked.mnemonic, passphrase: unlocked.passphrase ?? "", moveLink });
       } catch (e) {
         if (isLinkedElsewhereError((e as Error).message)) {
+          setLinkedAccount(e instanceof LinkedElsewhereError ? e.linkedAccount : null);
           if (moveLink) throw new Error(`${manifest.appName} can't move links yet. Sign into the other ${manifest.appName} account and stop Honest Money's access there, then try again.`);
           setElsewhere(true);
           setMoveAck(false);
@@ -219,8 +222,24 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
           </p>
           <p className="text-xs text-muted-foreground">
             Move the link to the account you're signed into now? {manifest.appName} cuts off the other account, deletes its
-            copy of the keys, cancels its waiting trades and emails both accounts. Nothing has been shared yet.
+            copy of the keys, cancels its waiting trades and emails both accounts. Nothing is linked yet.
           </p>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+            <dt className="text-muted-foreground">Linked now to</dt>
+            <dd className="break-all font-mono">{linkedAccount ?? "not shown by the site"}</dd>
+            <dt className="text-muted-foreground">Would move to</dt>
+            <dd className="break-all font-mono font-semibold">{manifest.accountLabel ?? "not shown by the site"}</dd>
+          </dl>
+          {manifest.accountLabel ? (
+            <p className="text-xs text-muted-foreground">
+              Only continue if "{manifest.accountLabel}" is your account. If someone asked you to do this, stop.
+            </p>
+          ) : (
+            <p className="text-xs text-destructive">
+              {manifest.appName} doesn't show which account you're signed into, so the link can't be moved. Sign into the other
+              account and stop Honest Money's access there instead.
+            </p>
+          )}
           <label className="flex items-start gap-2 text-xs">
             <Checkbox checked={moveAck} onCheckedChange={(v) => setMoveAck(v === true)} />
             <span>I understand the other account loses access.</span>
@@ -229,7 +248,7 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
       )}
       {error && <p className="text-xs text-destructive">{error}</p>}
       {(mode === "access" || elsewhere) && <div className="space-y-2"><Label htmlFor="delegate-password">Wallet password</Label><Input id="delegate-password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></div>}
-      <Button type="button" disabled={!mode || !ack || busy || !unlocked?.mnemonic || ((mode === "access" || elsewhere) && !password) || (elsewhere && !moveAck)} onClick={approve} className="w-full">
+      <Button type="button" disabled={!mode || !ack || busy || !unlocked?.mnemonic || ((mode === "access" || elsewhere) && !password) || (elsewhere && (!moveAck || !manifest.accountLabel))} onClick={approve} className="w-full">
         {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
         {elsewhere ? "Move the link to this account" : mode === "access" ? "Give access" : mode === "approve" ? "Link (approve each trade)" : "Pick an option"}
       </Button>

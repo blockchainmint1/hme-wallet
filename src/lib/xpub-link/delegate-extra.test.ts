@@ -32,7 +32,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const { validateDelegate, submitDelegate, onePerSitePocket, saveDelegateLink, listDelegateLinks, removeDelegateLink, currentBranchBook, MOVE_LINK_LINE, isLinkedElsewhereError } = await import("./delegate");
+const { validateDelegate, submitDelegate, onePerSitePocket, saveDelegateLink, listDelegateLinks, removeDelegateLink, currentBranchBook, MOVE_LINK_LINE, cleanAccountLabel, isLinkedElsewhereError } = await import("./delegate");
 const { EXTRA_FORMAT } = await import("./delegate-keys");
 const { setEcosystemSites } = await import("@/lib/web-login-hosts");
 const { validateRelayPost } = await import("@/lib/security/relay-policy");
@@ -267,11 +267,12 @@ describe("Seeds extra coins in a trading link", () => {
     const target = new URL("https://seeds.honest.money/api/public/hme-link/submit");
     store.clear();
     const m = seedsManifest(x25519.utils.randomPrivateKey(), {});
-    const manifest = validateDelegate(m.raw, m.url, {});
+    const manifest = validateDelegate({ ...m.raw, account_label: "b***@gmail.com" }, m.url, {});
+    expect(manifest.accountLabel).toBe("b***@gmail.com");
     const sent = captureSubmit();
     await submitDelegate({ manifest, mode: "approve", mnemonic: WORDS, moveLink: true });
     expect(sent.body?.["move_link"]).toBe(true);
-    expect(String(sent.body?.["message"])).toContain(`Move-Link: ${MOVE_LINK_LINE}`);
+    expect(String(sent.body?.["message"])).toContain(`Move-Link: ${MOVE_LINK_LINE}\nMove-To: b***@gmail.com\n`);
     expect(() => validateRelayPost(sent.body, target)).not.toThrow();
     // A plain link never asks to move, and the relay refuses move_link: false.
     store.clear();
@@ -280,6 +281,17 @@ describe("Seeds extra coins in a trading link", () => {
     expect(plain.body).not.toHaveProperty("move_link");
     expect(String(plain.body?.["message"])).not.toContain("Move-Link");
     expect(() => validateRelayPost({ ...plain.body, move_link: false }, target)).toThrow();
+  });
+
+  it("refuses to move a link when the site doesn't name the target account", async () => {
+    setEcosystemSites([SEEDS], true);
+    store.clear();
+    const m = seedsManifest(x25519.utils.randomPrivateKey(), {});
+    const sent = captureSubmit();
+    await expect(submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "approve", mnemonic: WORDS, moveLink: true })).rejects.toThrow(/which account/);
+    expect(sent.body).toBeUndefined();
+    expect(cleanAccountLabel("a\nb")).toBeNull();
+    expect(cleanAccountLabel("x".repeat(65))).toBeNull();
   });
 
   it("recognises Seeds' linked-to-another-account refusal", () => {
