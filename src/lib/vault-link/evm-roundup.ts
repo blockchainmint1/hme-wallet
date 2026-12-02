@@ -1,13 +1,13 @@
 /**
- * Vault "round up": find every stablecoin and ETH on the Vault seed's
+ * Vault "round up": find every stablecoin on the Vault seed's
  * Ethereum/Base addresses (m/44'/60'/0'/0/i, the addresses NectarPay hands
  * out per sale) and bring it to address #0 with HME Vault's `sweep-batch`
  * (up to 25 plain transfers to ONE destination, one approval). Addresses that
  * hold tokens but no ETH for the fee get a top-up first through Vault's
  * `native-disperse` (pinned Disperse contract, one approval).
  *
- * Only the stablecoins TSD Bridge accepts are gathered (MINT_SOURCES), plus
- * the chain's own ETH. Every request is built here from fresh chain reads and
+ * Only the stablecoins TSD Bridge accepts are gathered (MINT_SOURCES).
+ * Every request is built here from fresh chain reads and
  * every signed transaction is checked field-by-field before broadcast.
  * See HME Vault docs/offline-signing-handoff.md ("Batch sweep", "Disperse").
  */

@@ -319,7 +319,9 @@ export function VaultRoundUp({ profileId, onBuy }: {
               {plan.plan.batches.length > 0 ? (
                 <Step n={plan.plan.needsGas.length ? 2 : 1} title="Bring everything to address #0">
                   <p className="text-sm text-muted-foreground">
-                    {plan.plan.batches.reduce((s, b) => s + b.length, 0)} payments in {plan.plan.batches.length} Vault batch{plan.plan.batches.length > 1 ? "es" : ""} (up to 25 each). Leftover {EVM_CHAINS[chain].nativeSymbol} on each address comes along after its tokens.
+                    {plan.plan.batches.reduce((s, b) => s + b.length, 0)} payments in{" "}
+                    {plan.plan.batches.length} Vault batch{plan.plan.batches.length > 1 ? "es" : ""}{" "}
+                    (up to 25 each).
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2">
                     {plan.plan.batches.map((b, k) => (
