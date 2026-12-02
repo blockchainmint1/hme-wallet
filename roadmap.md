@@ -1,5 +1,10 @@
 # Roadmap
 
+## Seeds "move the link to this account" override (Dec 2)
+- [x] Wallet side: red box on Seeds' "linked to another account" refusal, tick + password, signed move request; relay allows it; tests pass. Seeds handoff: docs/Seeds-Move-Link-Handoff-2026-12-02.md.
+- [ ] Seeds builds its side and answers the leftover-balance question — waits on Seeds.
+- [ ] Auditor review, then publish web/APK/extension — waits on Seeds/auditor/Bobby.
+
 ## NectarPay TSD deep-rescan recovery (Dec 2)
 - [x] Stop failed TXC address/UTXO lookups and Omni RPC errors from being reported as empty balances; bound request concurrency, show TSD in the rescan result, and cover every token-total/per-address path with regression tests. 864 tests pass; disposable phone-view browser checks verify failed and complete scans.
 - [ ] Real unlocked NectarPay-linked wallet rescan finds the expected TSD — waits on Bobby.

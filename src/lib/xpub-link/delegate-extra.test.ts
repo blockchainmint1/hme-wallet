@@ -32,7 +32,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const { validateDelegate, submitDelegate, onePerSitePocket, saveDelegateLink, listDelegateLinks, removeDelegateLink, currentBranchBook } = await import("./delegate");
+const { validateDelegate, submitDelegate, onePerSitePocket, saveDelegateLink, listDelegateLinks, removeDelegateLink, currentBranchBook, MOVE_LINK_LINE, isLinkedElsewhereError } = await import("./delegate");
 const { EXTRA_FORMAT } = await import("./delegate-keys");
 const { setEcosystemSites } = await import("@/lib/web-login-hosts");
 const { validateRelayPost } = await import("@/lib/security/relay-policy");
@@ -261,5 +261,30 @@ describe("Seeds extra coins in a trading link", () => {
       await submitDelegate({ manifest, mode, mnemonic: WORDS });
       expect(() => validateRelayPost(sent.body, target), `${mode} ${Object.keys(optional).length}`).not.toThrow();
     }
+  });
+  it("moving a link from another Seeds account is signed into the message and passes the relay", async () => {
+    setEcosystemSites([SEEDS], true);
+    const target = new URL("https://seeds.honest.money/api/public/hme-link/submit");
+    store.clear();
+    const m = seedsManifest(x25519.utils.randomPrivateKey(), {});
+    const manifest = validateDelegate(m.raw, m.url, {});
+    const sent = captureSubmit();
+    await submitDelegate({ manifest, mode: "approve", mnemonic: WORDS, moveLink: true });
+    expect(sent.body?.["move_link"]).toBe(true);
+    expect(String(sent.body?.["message"])).toContain(`Move-Link: ${MOVE_LINK_LINE}`);
+    expect(() => validateRelayPost(sent.body, target)).not.toThrow();
+    // A plain link never asks to move, and the relay refuses move_link: false.
+    store.clear();
+    const plain = captureSubmit();
+    await submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "approve", mnemonic: WORDS });
+    expect(plain.body).not.toHaveProperty("move_link");
+    expect(String(plain.body?.["message"])).not.toContain("Move-Link");
+    expect(() => validateRelayPost({ ...plain.body, move_link: false }, target)).toThrow();
+  });
+
+  it("recognises Seeds' linked-to-another-account refusal", () => {
+    expect(isLinkedElsewhereError("wallet_linked_elsewhere")).toBe(true);
+    expect(isLinkedElsewhereError("wallet already linked to another Seeds account; revoke that link first")).toBe(true);
+    expect(isLinkedElsewhereError("already used")).toBe(false);
   });
 });

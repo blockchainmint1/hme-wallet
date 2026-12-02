@@ -10,6 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useWallet } from "@/lib/txc/wallet-context";
 import {
   fetchDelegateManifest,
+  isLinkedElsewhereError,
   submitDelegate,
   type DelegateManifest,
   type DelegateMode,
@@ -51,6 +52,9 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<string | null>(null);
   const [password, setPassword] = useState("");
+  // Seeds said this wallet is linked to a different Seeds account.
+  const [elsewhere, setElsewhere] = useState(false);
+  const [moveAck, setMoveAck] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -85,9 +89,21 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
     setBusy(true);
     setError(null);
     try {
-      if (mode === "access" && !await verifyWalletPassword(password, activeProfileId)) throw new Error("Wrong wallet password.");
+      const moveLink = elsewhere;
+      if ((mode === "access" || moveLink) && !await verifyWalletPassword(password, activeProfileId)) throw new Error("Wrong wallet password.");
       setPassword("");
-      const rec = await submitDelegate({ manifest, mode, mnemonic: unlocked.mnemonic, passphrase: unlocked.passphrase ?? "" });
+      let rec;
+      try {
+        rec = await submitDelegate({ manifest, mode, mnemonic: unlocked.mnemonic, passphrase: unlocked.passphrase ?? "", moveLink });
+      } catch (e) {
+        if (isLinkedElsewhereError((e as Error).message)) {
+          if (moveLink) throw new Error(`${manifest.appName} can't move links yet. Sign into the other ${manifest.appName} account and stop Honest Money's access there, then try again.`);
+          setElsewhere(true);
+          setMoveAck(false);
+          return;
+        }
+        throw e;
+      }
       setDone(
         update
           ? `Updated. ${rec.appName}'s link on Trading pocket ${rec.account} now covers ${added ? `${added} as well` : "the same coins"}. Same pocket and addresses, so no coins moved.`
@@ -196,11 +212,26 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
         </label>
       )}
 
+      {elsewhere && (
+        <div className="space-y-2 rounded-md border border-destructive/50 bg-destructive/5 p-3">
+          <p className="flex items-center gap-1 text-sm font-medium text-destructive">
+            <ShieldAlert className="h-4 w-4" /> This wallet is linked to a different {manifest.appName} account.
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Move the link to the account you're signed into now? {manifest.appName} cuts off the other account, deletes its
+            copy of the keys, cancels its waiting trades and emails both accounts. Nothing has been shared yet.
+          </p>
+          <label className="flex items-start gap-2 text-xs">
+            <Checkbox checked={moveAck} onCheckedChange={(v) => setMoveAck(v === true)} />
+            <span>I understand the other account loses access.</span>
+          </label>
+        </div>
+      )}
       {error && <p className="text-xs text-destructive">{error}</p>}
-      {mode === "access" && <div className="space-y-2"><Label htmlFor="delegate-password">Wallet password</Label><Input id="delegate-password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></div>}
-      <Button type="button" disabled={!mode || !ack || busy || !unlocked?.mnemonic || (mode === "access" && !password)} onClick={approve} className="w-full">
+      {(mode === "access" || elsewhere) && <div className="space-y-2"><Label htmlFor="delegate-password">Wallet password</Label><Input id="delegate-password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></div>}
+      <Button type="button" disabled={!mode || !ack || busy || !unlocked?.mnemonic || ((mode === "access" || elsewhere) && !password) || (elsewhere && !moveAck)} onClick={approve} className="w-full">
         {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-        {mode === "access" ? "Give access" : mode === "approve" ? "Link (approve each trade)" : "Pick an option"}
+        {elsewhere ? "Move the link to this account" : mode === "access" ? "Give access" : mode === "approve" ? "Link (approve each trade)" : "Pick an option"}
       </Button>
     </div>
   );

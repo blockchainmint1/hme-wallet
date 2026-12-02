@@ -242,12 +242,22 @@ function hexOf(b: Uint8Array): string {
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+/** Signed line that asks the site to end this wallet's link with any other account there. */
+export const MOVE_LINK_LINE = "End this wallet's link with any other account on this site and link it to this one.";
+
+/** Seeds' refusal when the wallet is still linked to a different Seeds account. */
+export function isLinkedElsewhereError(msg: string): boolean {
+  return msg === "wallet_linked_elsewhere" || /already linked to another seeds account/i.test(msg);
+}
+
 export function buildDelegateMessage(args: {
   host: string;
   challenge: string;
   paths: string[];
   mode: DelegateMode;
   payloadSha256: string;
+  /** Member confirmed moving this wallet's link away from another account on the site. */
+  moveLink?: boolean;
 }): string {
   const last =
     args.mode === "access"
@@ -261,6 +271,7 @@ export function buildDelegateMessage(args: {
     `Mode: ${args.mode}`,
     `Paths: ${args.paths.join(",")}`,
     `Payload-SHA256: ${args.payloadSha256}`,
+    ...(args.moveLink ? [`Move-Link: ${MOVE_LINK_LINE}`] : []),
     "",
     last,
   ].join("\n");
@@ -287,8 +298,9 @@ export async function submitDelegate(args: {
   mode: DelegateMode;
   mnemonic: string;
   passphrase?: string;
+  moveLink?: boolean;
 }): Promise<DelegateLinkRecord> {
-  const { manifest, mode, mnemonic, passphrase = "" } = args;
+  const { manifest, mode, mnemonic, passphrase = "", moveLink = false } = args;
   await refreshSpendingList();
   const grant = spendingGrant(manifest.host);
   if (!grant) throw new Error("This site is no longer on the verified spending list.");
@@ -349,6 +361,7 @@ export async function submitDelegate(args: {
     paths,
     mode,
     payloadSha256: payloadSha,
+    moveLink,
   });
   const signed = await signMessageWithSeed({ mnemonic, passphrase, kind: "bip44", change: 0, index: 0, message });
 
@@ -368,6 +381,7 @@ export async function submitDelegate(args: {
       app_name: "honest.money wallet",
       // Seeds reads the app name from a nested app.name; keep both fields.
       app: { name: "honest.money wallet" },
+      ...(moveLink ? { move_link: true } : {}),
     }),
   });
   const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
