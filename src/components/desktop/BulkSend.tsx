@@ -62,6 +62,7 @@ import {
 } from "@/components/wallet/RecipientSafety";
 import { VaultBulkSend } from "@/components/desktop/VaultBulkSend";
 import { UsdcBulkSend } from "@/components/desktop/UsdcBulkSend";
+import { EthBulkSend } from "@/components/desktop/EthBulkSend";
 
 type Step = BulkSavedStep;
 const VB: Record<string, number> = { bip84: 68, bip49: 91, bip44: TXC_P2PKH_INPUT_VB };
@@ -82,18 +83,18 @@ function scriptHexFor(pubkey: Uint8Array, kind: DerivationKind): string | undefi
 
 export function BulkSend() {
   const { unlocked } = useWallet();
-  const [network, setNetwork] = useState<"txc" | "usdc">("txc");
+  const [network, setNetwork] = useState<"txc" | "usdc" | "eth">("txc");
   if (unlocked?.mode === "vault") return <VaultBulkSend />;
   return (
     <>
       <div className="mb-6 inline-flex rounded-md border p-1 text-sm" role="tablist" aria-label="What to send">
-        {([["txc", "TXC & TSD"], ["usdc", "USDC"]] as const).map(([id, label]) => (
+        {([["txc", "TXC & TSD"], ["usdc", "USDC"], ["eth", "ETH"]] as const).map(([id, label]) => (
           <button key={id} type="button" role="tab" aria-selected={network === id}
             className={`rounded px-3 py-1.5 ${network === id ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
             onClick={() => setNetwork(id)}>{label}</button>
         ))}
       </div>
-      {network === "usdc" ? <UsdcBulkSend /> : <RegularBulkSend />}
+      {network === "usdc" ? <UsdcBulkSend /> : network === "eth" ? <EthBulkSend /> : <RegularBulkSend />}
     </>
   );
 }

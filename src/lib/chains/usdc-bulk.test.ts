@@ -91,3 +91,20 @@ describe("USDC send to many", () => {
     expect(usdcStartFeeNeeded(10n, 2, false)).toBe(10n * (60_000n + 80_000n));
   });
 });
+
+describe("ETH send to many", () => {
+  it("parses 18-decimal amounts", () => {
+    const { rows, errors } = parseUsdcCsv(`${A},0.000000000000000001\n${B},1.5`, null, 18);
+    expect(errors).toEqual([]);
+    expect(rows.map((r) => r.amount)).toEqual([1n, 1_500_000_000_000_000_000n]);
+  });
+  it("only signs disperseEther with value equal to the list total", async () => {
+    const { assertDisperseEtherRequest, disperseEtherCalldata } = await import("./usdc-bulk");
+    const [batch] = batchUsdcRows(parseUsdcCsv(`${A},1\n${B},2`, null, 18).rows);
+    const data = disperseEtherCalldata(batch!);
+    expect(() => assertDisperseEtherRequest(batch!, { to: DISPERSE_ADDRESS, data, value: batch!.total, chainId: 1 })).not.toThrow();
+    expect(() => assertDisperseEtherRequest(batch!, { to: DISPERSE_ADDRESS, data, value: batch!.total + 1n })).toThrow();
+    expect(() => assertDisperseEtherRequest(batch!, { to: DISPERSE_ADDRESS, data, value: batch!.total, chainId: 8453 })).toThrow();
+    expect(() => assertDisperseEtherRequest(batch!, { to: A, data, value: batch!.total })).toThrow();
+  });
+});

@@ -60,6 +60,7 @@ export function usdcContract(chain: UsdcBulkChain): Address {
 export function parseUsdcCsv(
   text: string,
   own: Address | null,
+  decimals = 6,
 ): { rows: UsdcRow[]; errors: string[] } {
   const rows: UsdcRow[] = [];
   const errors: string[] = [];
@@ -82,9 +83,11 @@ export function parseUsdcCsv(
       return void errors.push(
         `Line ${line}: address checksum doesn't match — a character may be wrong`,
       );
-    if (!/^\d+(\.\d{1,6})?$/.test(b))
-      return void errors.push(`Line ${line}: amount must be a number with at most 6 decimals`);
-    const amount = parseUnits(b, 6);
+    if (!new RegExp(`^\\d+(\\.\\d{1,${decimals}})?$`).test(b))
+      return void errors.push(
+        `Line ${line}: amount must be a number with at most ${decimals} decimals`,
+      );
+    const amount = parseUnits(b, decimals);
     if (amount <= 0n) return void errors.push(`Line ${line}: amount must be above zero`);
     const address = getAddress(a.toLowerCase());
     const key = address.toLowerCase();
@@ -192,6 +195,43 @@ export function usdcStartFeeNeeded(
     ((needsApproval ? USDC_APPROVE_GAS : 0n) + disperseTokenGasBudget(firstBatchRecipients))
   );
 }
+
+// ---- ETH on Ethereum: disperseEther(recipients, values) with value = exact batch total ----
+const DISPERSE_ETHER_ABI = [
+  {
+    type: "function",
+    name: "disperseEther",
+    stateMutability: "payable",
+    inputs: [
+      { name: "recipients", type: "address[]" },
+      { name: "values", type: "uint256[]" },
+    ],
+    outputs: [],
+  },
+] as const;
+export function disperseEtherCalldata(batch: UsdcBatch): Hex {
+  return encodeFunctionData({
+    abi: DISPERSE_ETHER_ABI,
+    functionName: "disperseEther",
+    args: [batch.recipients, batch.values],
+  });
+}
+/** The only ETH bulk payment allowed: disperseEther on the pinned contract, value = reviewed total, Ethereum only. */
+export function assertDisperseEtherRequest(batch: UsdcBatch, req: Prepared): void {
+  assertReviewedEvmBulkSurface("desktop-eth-disperse-ether");
+  if (
+    !same(req.to, DISPERSE_ADDRESS) ||
+    req.value !== batch.total ||
+    req.data !== disperseEtherCalldata(batch) ||
+    (req.chainId != null && req.chainId !== 1)
+  ) {
+    throw new Error("The payment didn't match the list you reviewed. Nothing was signed.");
+  }
+}
+export function disperseEtherGasBudget(recipients: number): bigint {
+  return 50_000n + 15_000n * BigInt(recipients);
+}
+export const ethBulkKey = (fingerprint: string) => `hme.eth-bulk.v1:${fingerprint}:eth`;
 
 export interface UsdcSavedStep {
   recipients: number;

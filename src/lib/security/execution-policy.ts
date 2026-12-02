@@ -39,9 +39,10 @@ export function assertReviewedVaultBatchSurface(surface: string): asserts surfac
  * The only EVM bulk payments a regular (key-holding) wallet may sign: desktop
  * Send to many for USDC on Ethereum/Base through the pinned Disperse contract
  * (`disperseToken` with exactly the reviewed list, plus an exact approval),
+ * and ETH on Ethereum (`disperseEther`, value = exact list total), both
  * enforced byte-exact in src/lib/chains/usdc-bulk.ts.
  */
-export const REVIEWED_EVM_BULK_SURFACES = Object.freeze(["desktop-usdc-disperse-token"] as const);
+export const REVIEWED_EVM_BULK_SURFACES = Object.freeze(["desktop-usdc-disperse-token", "desktop-eth-disperse-ether"] as const);
 export function assertReviewedEvmBulkSurface(surface: string): void {
   if (!(REVIEWED_EVM_BULK_SURFACES as readonly string[]).includes(surface)) throw new Error("That kind of bulk payment hasn't been reviewed. Nothing was sent.");
 }
