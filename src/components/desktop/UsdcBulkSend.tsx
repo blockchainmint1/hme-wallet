@@ -5,7 +5,11 @@ import { AlertTriangle, Check, ExternalLink, Upload } from "lucide-react";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { rootFingerprintHex } from "@/lib/txc/fingerprint";
 import { deriveEvmAccount, EVM_CHAINS, evmClient, formatEth } from "@/lib/chains/evm";
-import { sendEvmTransaction } from "@/lib/chains/evm-send";
+import { checkPendingEvmTx, forgetRawTx, sendEvmTransaction } from "@/lib/chains/evm-send";
+import {
+  RecipientListSafetyNotice,
+  useRecipientListSafety,
+} from "@/components/wallet/RecipientSafety";
 import { DISPERSE_ADDRESS } from "@/lib/vault-link/evm-roundup";
 import {
   USDC_BULK_CHAINS,
@@ -17,6 +21,9 @@ import {
   disperseTokenCalldata,
   parseUsdcCsv,
   usdcBulkKey,
+  usdcStartFeeNeeded,
+  USDC_APPROVE_GAS,
+  disperseTokenGasBudget,
   usdcContract,
   type UsdcBulkChain,
   type UsdcSavedStep,
@@ -89,6 +96,10 @@ export function UsdcBulkSend() {
   const batches = useMemo(() => batchUsdcRows(parsed.rows), [parsed.rows]);
   const total = batches.reduce((s, b) => s + b.total, 0n);
   const unsettled = steps.some((s) => s.state === "sent");
+  const listSafety = useRecipientListSafety(
+    { family: "evm", self: account?.address ?? null },
+    parsed.rows.map((r) => r.address),
+  );
 
   const bal = useQuery({
     queryKey: ["usdc-bulk-balance", chain, account?.address],
@@ -104,7 +115,15 @@ export function UsdcBulkSend() {
         }) as Promise<bigint>,
         pub.getBalance({ address: account!.address }),
       ]);
-      return { token, native };
+      const fees = await pub.estimateFeesPerGas().catch(() => null);
+      const maxFee = fees?.maxFeePerGas ?? (await pub.getGasPrice());
+      const allowance = (await pub.readContract({
+        address: usdcContract(chain),
+        abi: erc20Abi,
+        functionName: "allowance",
+        args: [account!.address, DISPERSE_ADDRESS],
+      })) as bigint;
+      return { token, native, maxFee, allowance };
     },
   });
 
@@ -113,7 +132,22 @@ export function UsdcBulkSend() {
     const next = [...steps];
     for (let i = 0; i < next.length; i++) {
       const s = next[i]!;
-      if (s.state === "sent" && s.hash) next[i] = { ...s, state: await waitOk(chain, s.hash) };
+      if (s.state !== "sent" || !s.hash) continue;
+      const receipt = await evmClient(chain)
+        .getTransactionReceipt({ hash: s.hash })
+        .catch(() => null);
+      if (receipt) {
+        next[i] = { ...s, state: receipt.status === "success" ? "confirmed" : "failed" };
+        forgetRawTx(s.hash);
+        continue;
+      }
+      // Not mined: "dropped" only once its nonce slot was filled by another
+      // transaction (it can never confirm); otherwise it stays pending and blocks.
+      const verdict = await checkPendingEvmTx(chain, s.hash).catch(() => "pending" as const);
+      if (verdict === "dropped") {
+        next[i] = { ...s, state: "dropped" };
+        forgetRawTx(s.hash);
+      }
     }
     save(next);
     setBusy(false);
@@ -151,6 +185,22 @@ export function UsdcBulkSend() {
         throw new Error(
           `Not enough USDC: you have ${usdc(have)}, the list needs ${usdc(total)}. Nothing was sent.`,
         );
+      {
+        const fees = await pub.estimateFeesPerGas().catch(() => null);
+        const maxFee = fees?.maxFeePerGas ?? (await pub.getGasPrice());
+        const allow0 = (await pub.readContract({
+          address: token,
+          abi: erc20Abi,
+          functionName: "allowance",
+          args: [account.address, DISPERSE_ADDRESS],
+        })) as bigint;
+        const need = usdcStartFeeNeeded(maxFee, plan[0]?.recipients.length ?? 0, allow0 < total);
+        const eth = await pub.getBalance({ address: account.address });
+        if (eth < need)
+          throw new Error(
+            `Not enough ETH for network fees: about ${formatEth(need)} ETH needed to start, you have ${formatEth(eth)}. Nothing was sent.`,
+          );
+      }
       const walletClient = createWalletClient({
         account,
         chain: EVM_CHAINS[chain].viemChain,
@@ -191,6 +241,11 @@ export function UsdcBulkSend() {
           walletClient,
           { to: DISPERSE_ADDRESS, data: disperseTokenCalldata(chain, b), value: 0n },
           (req) => assertDisperseTokenRequest(chain, b, req),
+          // Recorded before broadcast: a lost reply still blocks a second run.
+          (signed) => {
+            next = next.map((s, j) => (j === i ? { ...s, hash: signed, state: "sent" } : s));
+            save(next);
+          },
         );
         next = next.map((s, j) => (j === i ? { ...s, hash, state: "sent" } : s));
         save(next);
@@ -199,7 +254,7 @@ export function UsdcBulkSend() {
         save(next);
         if (state === "failed")
           throw new Error(
-            `Payment ${i + 1} failed on-chain; its USDC stayed in your wallet. Later payments were not sent.`,
+            `Payment ${i + 1} failed on-chain; its USDC stayed in your wallet and later payments were not sent. One common cause: a recipient on Circle's USDC blocklist makes the whole payment fail. Check the list, then try again.`,
           );
         if (state === "sent")
           throw new Error(
@@ -222,7 +277,20 @@ export function UsdcBulkSend() {
       </p>
     );
   const native = bal.data?.native;
+  const needsApproval = bal.data ? bal.data.allowance < total : true;
+  const feeEstimate = bal.data
+    ? bal.data.maxFee *
+      ((needsApproval ? USDC_APPROVE_GAS : 0n) +
+        batches.reduce((g, b) => g + disperseTokenGasBudget(b.recipients.length), 0n))
+    : null;
+  const startNeed =
+    bal.data && batches[0]
+      ? usdcStartFeeNeeded(bal.data.maxFee, batches[0].recipients.length, needsApproval)
+      : 0n;
+  const ethShort = !!bal.data && batches.length > 0 && bal.data.native < startNeed;
   const canSend =
+    !listSafety.blocked &&
+    !ethShort &&
     !busy &&
     !unsettled &&
     parsed.errors.length === 0 &&
@@ -308,6 +376,23 @@ export function UsdcBulkSend() {
             <span>Total</span>
             <span>{usdc(total)}</span>
           </div>
+          {feeEstimate != null && batches.length > 0 && (
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Estimated network fees</span>
+              <span>~{formatEth(feeEstimate)} ETH</span>
+            </div>
+          )}
+          {ethShort && (
+            <p className="flex gap-1.5 text-destructive">
+              <AlertTriangle className="h-4 w-4 shrink-0" /> Not enough ETH to start: about{" "}
+              {formatEth(startNeed)} ETH needed for {needsApproval ? "the approval and " : ""}the
+              first payment.
+            </p>
+          )}
+          <RecipientListSafetyNotice
+            safety={listSafety}
+            linesFor={(a) => parsed.rows.filter((r) => r.address === a).map((r) => r.line)}
+          />
           {bal.data && total > bal.data.token && (
             <p className="flex gap-1.5 text-destructive">
               <AlertTriangle className="h-4 w-4 shrink-0" /> Not enough USDC for this list.
@@ -330,7 +415,9 @@ export function UsdcBulkSend() {
                       ? "waiting to confirm"
                       : s.state === "waiting"
                         ? "not sent"
-                        : s.state}
+                        : s.state === "dropped"
+                          ? "dropped — never sent"
+                          : s.state}
                     {s.hash && (
                       <a
                         href={EVM_CHAINS[chain].explorerTx(s.hash)}

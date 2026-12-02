@@ -7,6 +7,7 @@ import {
   batchUsdcRows,
   disperseTokenCalldata,
   parseUsdcCsv,
+  usdcStartFeeNeeded,
   usdcContract,
 } from "./usdc-bulk";
 
@@ -77,5 +78,16 @@ describe("USDC send to many", () => {
     expect(() =>
       assertUsdcApproveRequest("eth", 5n, { to: usdcContract("base"), data: approveCalldata(5n) }),
     ).toThrow();
+  });
+  it("checks the EIP-55 checksum on mixed-case addresses", () => {
+    const good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    const bad = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
+    expect(parseUsdcCsv(`${good},1`, null).errors).toEqual([]);
+    expect(parseUsdcCsv(`${good.toLowerCase()},1`, null).errors).toEqual([]);
+    expect(parseUsdcCsv(`${bad},1`, null).errors[0]).toMatch(/checksum/);
+  });
+  it("needs ETH for the approval plus the first payment before starting", () => {
+    expect(usdcStartFeeNeeded(10n, 2, true)).toBe(10n * (70_000n + 60_000n + 80_000n));
+    expect(usdcStartFeeNeeded(10n, 2, false)).toBe(10n * (60_000n + 80_000n));
   });
 });

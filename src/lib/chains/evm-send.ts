@@ -25,8 +25,7 @@ export interface EvmTxRequest {
   gas?: bigint;
 }
 
-const KEY = (chain: EvmChainId, address: string) =>
-  `evm-nonce:${chain}:${address.toLowerCase()}`;
+const KEY = (chain: EvmChainId, address: string) => `evm-nonce:${chain}:${address.toLowerCase()}`;
 const RAW_KEY = "hme.evm-raw-tx.v1";
 
 function readReserved(chain: EvmChainId, address: string): number | null {
@@ -50,7 +49,10 @@ function writeReserved(chain: EvmChainId, address: string, nonce: number) {
 }
 
 /** Signed raw txs we may need to re-broadcast (public data only). */
-type RawStore = Record<string, { chain: EvmChainId; raw: Hex; nonce: number; from: string; at: number }>;
+type RawStore = Record<
+  string,
+  { chain: EvmChainId; raw: Hex; nonce: number; from: string; at: number }
+>;
 
 function readRaw(): RawStore {
   try {
@@ -79,7 +81,8 @@ function msgOf(e: unknown): string {
   const err = e as { message?: string; details?: string; shortMessage?: string };
   return `${err?.message ?? ""} ${err?.details ?? ""} ${err?.shortMessage ?? ""}`.toLowerCase();
 }
-const isAlreadyKnown = (m: string) => m.includes("already known") || m.includes("known transaction");
+const isAlreadyKnown = (m: string) =>
+  m.includes("already known") || m.includes("known transaction");
 const isNonceCollision = (m: string) =>
   m.includes("replacement transaction underpriced") ||
   m.includes("replacement_underpriced") ||
@@ -104,7 +107,15 @@ export async function sendEvmTransaction(
   chainId: EvmChainId,
   walletClient: WalletClient,
   tx: EvmTxRequest,
-  beforeSign?: (request: { to?: Address | null; data?: Hex; value?: bigint; chainId?: number; account?: unknown }) => void | Promise<void>,
+  beforeSign?: (request: {
+    to?: Address | null;
+    data?: Hex;
+    value?: bigint;
+    chainId?: number;
+    account?: unknown;
+  }) => void | Promise<void>,
+  /** Called with the signed transaction's hash BEFORE it is broadcast, so callers can record the attempt. */
+  onSigned?: (hash: Hex) => void | Promise<void>,
 ): Promise<`0x${string}`> {
   const pub = evmClient(chainId);
   const account = walletClient.account;
@@ -140,28 +151,33 @@ export async function sendEvmTransaction(
       const raw = await walletClient.signTransaction(
         request as Parameters<WalletClient["signTransaction"]>[0],
       );
-      let hash: Hex;
-      try {
-        hash = await pub.sendRawTransaction({ serializedTransaction: raw });
-      } catch (e) {
-        if (!isAlreadyKnown(msgOf(e))) throw e;
-        const { keccak256 } = await import("viem");
-        hash = keccak256(raw);
-      }
-      if (chainId === "zcu") writeReserved(chainId, address, nonce);
+      const { keccak256 } = await import("viem");
+      const hash: Hex = keccak256(raw);
+      // Keep the signed bytes and tell the caller before broadcasting: a lost
+      // reply must still leave a record that Check again can resolve.
       const s = readRaw();
       s[hash.toLowerCase()] = { chain: chainId, raw, nonce, from: address, at: Date.now() };
       writeRaw(s);
+      await onSigned?.(hash);
+      try {
+        await pub.sendRawTransaction({ serializedTransaction: raw });
+      } catch (e) {
+        if (!isAlreadyKnown(msgOf(e))) throw e;
+      }
+      if (chainId === "zcu") writeReserved(chainId, address, nonce);
       // Make sure the node really kept it; re-push once if not.
       await new Promise((r) => setTimeout(r, 2500));
       const seen = await pub.getTransaction({ hash }).catch(() => null);
-      if (!seen) await pub.sendRawTransaction({ serializedTransaction: raw }).catch(() => undefined);
+      if (!seen)
+        await pub.sendRawTransaction({ serializedTransaction: raw }).catch(() => undefined);
       return hash;
     } catch (e) {
       lastErr = e;
       if (isNonceCollision(msgOf(e))) {
         // Re-read the chain rather than guessing; never skip ahead of it.
-        const fresh = await pub.getTransactionCount({ address, blockTag: "pending" }).catch(() => nonce + 1);
+        const fresh = await pub
+          .getTransactionCount({ address, blockTag: "pending" })
+          .catch(() => nonce + 1);
         nonce = Math.max(fresh, nonce + 1);
         continue;
       }

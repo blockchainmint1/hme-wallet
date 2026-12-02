@@ -77,6 +77,11 @@ export function parseUsdcCsv(
     if (rest.some((r) => r)) return void errors.push(`Line ${line}: expected address,amount`);
     if (!isAddress(a, { strict: false }))
       return void errors.push(`Line ${line}: not an Ethereum/Base address`);
+    // Mixed case carries an EIP-55 checksum: a single changed character must fail, not be lowercased away.
+    if (/[a-f]/.test(a.slice(2)) && /[A-F]/.test(a.slice(2)) && !isAddress(a, { strict: true }))
+      return void errors.push(
+        `Line ${line}: address checksum doesn't match — a character may be wrong`,
+      );
     if (!/^\d+(\.\d{1,6})?$/.test(b))
       return void errors.push(`Line ${line}: amount must be a number with at most 6 decimals`);
     const amount = parseUnits(b, 6);
@@ -171,11 +176,28 @@ export async function assertPinnedDisperse(chain: UsdcBulkChain): Promise<void> 
   }
 }
 
+/** Rough gas budgets for fee display and the "enough ETH" check (live estimates need the approval first). */
+export const USDC_APPROVE_GAS = 70_000n;
+export function disperseTokenGasBudget(recipients: number): bigint {
+  return 60_000n + 40_000n * BigInt(recipients);
+}
+/** ETH needed before starting: the approval (if needed) plus the first payment. */
+export function usdcStartFeeNeeded(
+  maxFeePerGas: bigint,
+  firstBatchRecipients: number,
+  needsApproval: boolean,
+): bigint {
+  return (
+    maxFeePerGas *
+    ((needsApproval ? USDC_APPROVE_GAS : 0n) + disperseTokenGasBudget(firstBatchRecipients))
+  );
+}
+
 export interface UsdcSavedStep {
   recipients: number;
   total: string;
   hash?: Hex;
-  state: "waiting" | "sent" | "confirmed" | "failed";
+  state: "waiting" | "sent" | "confirmed" | "failed" | "dropped";
 }
 export const usdcBulkKey = (fingerprint: string, chain: UsdcBulkChain) =>
   `hme.usdc-bulk.v1:${fingerprint}:${chain}`;
