@@ -135,6 +135,7 @@ export function DelegateLinkCard({ manifestUrl, onDone }: { manifestUrl: string;
               This wallet is already linked to {manifest.appName} on Trading pocket {account}. This replaces that
               link{added ? ` and adds ${added}` : ""}. Same pocket and addresses, so no coins move.
               {update.mode === "access" ? ` ${manifest.appName} already holds this pocket's keys, so only “Give access” is offered.` : ""}
+              {update.mode === "approve" && !manifest.modes.includes("approve") ? ` Your current ${manifest.appName} link approves each trade. Re-linking changes it to full access, which shares this pocket's keys with ${manifest.appName}.` : ""}
             </p>
           )}
           <p className="text-xs text-muted-foreground">

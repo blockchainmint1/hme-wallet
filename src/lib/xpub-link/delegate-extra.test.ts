@@ -14,7 +14,9 @@ import * as ecc from "@bitcoinerlab/secp256k1";
 import { BIP32Factory } from "bip32";
 
 const SEEDS = { host: "seeds.honest.money", label: "SEEDS", delegate: true, delegate_modes: ["approve", "access"] as ("approve" | "access")[], delegate_branches: [1106] };
-vi.mock("@/lib/ecosystem-sites.functions", () => ({ getEcosystemSites: async () => ({ sites: [SEEDS], verified: true }) }));
+const CHAT = { ...SEEDS, host: "chat.honest.money", label: "HME Chat" };
+let registrySites: (typeof SEEDS)[] = [SEEDS];
+vi.mock("@/lib/ecosystem-sites.functions", () => ({ getEcosystemSites: async () => ({ sites: registrySites, verified: true }) }));
 
 const store = new Map<string, string>();
 beforeEach(() => {
@@ -29,6 +31,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  registrySites = [SEEDS];
   vi.unstubAllGlobals();
 });
 
@@ -60,8 +63,7 @@ const EXTRA: Record<string, string> = {
   XMR: "m/44'/128'/1106'",
 };
 
-function seedsManifest(recipientPriv: Uint8Array, optional: Record<string, string> = EXTRA) {
-  const host = "seeds.honest.money";
+function seedsManifest(recipientPriv: Uint8Array, optional: Record<string, string> = EXTRA, host = "seeds.honest.money") {
   return {
     raw: {
       type: "hm-link-delegate",
@@ -162,6 +164,20 @@ describe("Seeds extra coins in a trading link", () => {
     const manifest = validateDelegate(m.raw, m.url, {});
     expect(manifest.modes).toEqual(["access"]);
     await expect(submitDelegate({ manifest, mode: "approve", mnemonic: WORDS })).rejects.toThrow();
+  });
+
+  it("approve-every-trade never sends extra coins or any private key", async () => {
+    registrySites = [CHAT];
+    setEcosystemSites([CHAT], true);
+    const m = seedsManifest(x25519.utils.randomPrivateKey(), EXTRA, CHAT.host);
+    const manifest = validateDelegate(m.raw, m.url, {});
+    const sent = captureSubmit();
+    const rec = await submitDelegate({ manifest, mode: "approve", mnemonic: WORDS });
+    expect(sent.body!["paths"]).toEqual(Object.values(CORE));
+    expect(Object.keys(sent.body!["xpubs"] as object)).toEqual(Object.keys(CORE));
+    expect(sent.body!["payload"]).toBeUndefined();
+    expect(rec.extraChains).toBeUndefined();
+    registrySites = [SEEDS];
   });
 
   it("skips an extra coin whose key method is missing or different", () => {
