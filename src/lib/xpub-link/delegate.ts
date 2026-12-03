@@ -171,8 +171,7 @@ export function validateDelegate(
       );
   }
   const modes = grant!.modes.filter(
-    // Seeds refuses new "approve every trade" links (Dec 2026); existing ones keep working.
-    (m) => m !== "approve" || (host !== "seeds.honest.money" && !requiredExtra && chains.length > 0 && prior?.mode !== "access" && !reusesRevoked),
+    (m) => m !== "approve" || (!requiredExtra && chains.length > 0 && prior?.mode !== "access" && !reusesRevoked),
   );
   if (modes.length === 0)
     fail(

@@ -13,8 +13,8 @@ import { base58, base64url, base64urlnopad } from "@scure/base";
 import * as ecc from "@bitcoinerlab/secp256k1";
 import { BIP32Factory } from "bip32";
 
-const SEEDS = { host: "seeds.honest.money", label: "SEEDS", delegate: true, delegate_modes: ["approve", "access"] as ("approve" | "access")[], delegate_branches: [1106] };
-const CHAT = { ...SEEDS, host: "chat.honest.money", label: "HME Chat" };
+const SEEDS = { host: "seeds.honest.money", label: "SEEDS", delegate: true, delegate_modes: ["access"] as ("approve" | "access")[], delegate_branches: [1106] };
+const CHAT = { ...SEEDS, host: "chat.honest.money", label: "HME Chat", delegate_modes: ["approve", "access"] as ("approve" | "access")[] };
 let registrySites: (typeof SEEDS)[] = [SEEDS];
 vi.mock("@/lib/ecosystem-sites.functions", () => ({ getEcosystemSites: async () => ({ sites: registrySites, verified: true }) }));
 
@@ -158,7 +158,7 @@ describe("Seeds extra coins in a trading link", () => {
     expect(rec.extraChains).toEqual(Object.keys(EXTRA));
   });
 
-  it("Seeds no longer offers approve-every-trade for new links", async () => {
+  it("a registry entry without approve offers only Give access", async () => {
     setEcosystemSites([SEEDS], true);
     const m = seedsManifest(x25519.utils.randomPrivateKey());
     const manifest = validateDelegate(m.raw, m.url, {});
