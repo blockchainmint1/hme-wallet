@@ -110,7 +110,7 @@ describe("Seeds extra coins in a trading link", () => {
     const v = validateDelegate(m.raw, m.url, {});
     expect(v.chains).toEqual(["TXC", "ISK", "BTC", "LTC", "EVM"]);
     expect(v.extraChains).toEqual(["DOGE", "BCH", "DASH", "TRX", "SOL", "ZEC", "XRP", "ATOM", "RUNE", "ADA", "XMR"]);
-    expect(v.modes).toEqual(["approve", "access"]);
+    expect(v.modes).toEqual(["access"]);
   });
 
   it("refuses an extra coin on the savings account or another branch", () => {
@@ -156,16 +156,12 @@ describe("Seeds extra coins in a trading link", () => {
     expect(rec.extraChains).toEqual(Object.keys(EXTRA));
   });
 
-  it("approve-every-trade never sends extra coins or any private key", async () => {
+  it("Seeds no longer offers approve-every-trade for new links", async () => {
     setEcosystemSites([SEEDS], true);
     const m = seedsManifest(x25519.utils.randomPrivateKey());
     const manifest = validateDelegate(m.raw, m.url, {});
-    const sent = captureSubmit();
-    const rec = await submitDelegate({ manifest, mode: "approve", mnemonic: WORDS });
-    expect(sent.body!["paths"]).toEqual(Object.values(CORE));
-    expect(Object.keys(sent.body!["xpubs"] as object)).toEqual(Object.keys(CORE));
-    expect(sent.body!["payload"]).toBeUndefined();
-    expect(rec.extraChains).toBeUndefined();
+    expect(manifest.modes).toEqual(["access"]);
+    await expect(submitDelegate({ manifest, mode: "approve", mnemonic: WORDS })).rejects.toThrow();
   });
 
   it("skips an extra coin whose key method is missing or different", () => {
@@ -253,7 +249,7 @@ describe("Seeds extra coins in a trading link", () => {
   it("the wallet's own relay accepts the real link body, with and without extra coins", async () => {
     setEcosystemSites([SEEDS], true);
     const target = new URL("https://seeds.honest.money/api/public/hme-link/submit");
-    for (const [mode, optional] of [["access", EXTRA], ["approve", EXTRA], ["access", {}]] as const) {
+    for (const [mode, optional] of [["access", EXTRA], ["access", {}]] as const) {
       store.clear();
       const m = seedsManifest(x25519.utils.randomPrivateKey(), optional);
       const manifest = validateDelegate(m.raw, m.url, {});
@@ -270,14 +266,14 @@ describe("Seeds extra coins in a trading link", () => {
     const manifest = validateDelegate({ ...m.raw, account_label: "b***@gmail.com" }, m.url, {});
     expect(manifest.accountLabel).toBe("b***@gmail.com");
     const sent = captureSubmit();
-    await submitDelegate({ manifest, mode: "approve", mnemonic: WORDS, moveLink: true });
+    await submitDelegate({ manifest, mode: "access", mnemonic: WORDS, moveLink: true });
     expect(sent.body?.["move_link"]).toBe(true);
     expect(String(sent.body?.["message"])).toContain(`Move-Link: ${MOVE_LINK_LINE}\nMove-To: b***@gmail.com\n`);
     expect(() => validateRelayPost(sent.body, target)).not.toThrow();
     // A plain link never asks to move, and the relay refuses move_link: false.
     store.clear();
     const plain = captureSubmit();
-    await submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "approve", mnemonic: WORDS });
+    await submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "access", mnemonic: WORDS });
     expect(plain.body).not.toHaveProperty("move_link");
     expect(String(plain.body?.["message"])).not.toContain("Move-Link");
     expect(() => validateRelayPost({ ...plain.body, move_link: false }, target)).toThrow();
@@ -288,7 +284,7 @@ describe("Seeds extra coins in a trading link", () => {
     store.clear();
     const m = seedsManifest(x25519.utils.randomPrivateKey(), {});
     const sent = captureSubmit();
-    await expect(submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "approve", mnemonic: WORDS, moveLink: true })).rejects.toThrow(/which account/);
+    await expect(submitDelegate({ manifest: validateDelegate(m.raw, m.url, {}), mode: "access", mnemonic: WORDS, moveLink: true })).rejects.toThrow(/which account/);
     expect(sent.body).toBeUndefined();
     expect(cleanAccountLabel("a\nb")).toBeNull();
     expect(cleanAccountLabel("x".repeat(65))).toBeNull();
