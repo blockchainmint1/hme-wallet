@@ -4,7 +4,7 @@
  * TSD Swap issues the same `hm-link-xpubs` manifest as Nectar Pay, so we reuse
  * the shared derivation/signing helpers in `@/lib/nectar/link` and only swap in
  * the TSD trusted hosts and proxy. The wallet hands over watch-only account
- * xpubs (TXC + EVM + the rest), signed by the TXC identity key. No seed, no
+ * xpubs (TXC + EVM only, the keys TSD Swap accepts), signed by the TXC identity key. No seed, no
  * private keys, no spending authority.
  *
  * The claim response may issue a TSD Swap API key, which we store on the
@@ -145,6 +145,19 @@ export async function fetchTsdManifest(manifestUrl: string): Promise<TsdLinkMani
   return manifest;
 }
 
+/** Keys TSD Swap takes: TXC account xpub and the EVM account key, nothing else. */
+export const TSD_LINK_CHAINS = ["TXC", "EVM"] as const;
+
+export function tsdLinkXpubs(all: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const c of TSD_LINK_CHAINS) {
+    const v = all[c];
+    if (!v) throw new Error(`Couldn't prepare the ${c} key for TSD Swap.`);
+    out[c] = v;
+  }
+  return out;
+}
+
 export interface TsdLinkResult {
   ok: boolean;
   account_id?: string;
@@ -163,6 +176,9 @@ export async function submitTsdLink(args: {
 }): Promise<TsdLinkResult> {
   const { manifest, mnemonic, passphrase = "", profileId } = args;
   const keys = await deriveWalletKeys(mnemonic, passphrase);
+  // TSD Swap accepts only its own wire chains (TXC + EVM; Base defaults to the
+  // EVM address) and refuses the whole body when extra keys are sent.
+  const xpubs = tsdLinkXpubs(keys.xpubs);
 
   const payload = {
     v: 1,
@@ -170,8 +186,8 @@ export async function submitTsdLink(args: {
     challenge_id: manifest.challenge_id,
     from: manifest.from,
     callback_url: manifest.callback_url,
-    chains: Object.keys(keys.xpubs).sort(),
-    xpubs: keys.xpubs,
+    chains: Object.keys(xpubs).sort(),
+    xpubs,
     exp: manifest.exp,
     issued_at: new Date().toISOString(),
   } as const;
