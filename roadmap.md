@@ -1,5 +1,9 @@
 # Roadmap
 
+## Android release 0.1.202612060115 (Dec 6)
+- [x] Download GitHub artifact 15962449149 from run 47592072791; verify archive/APK checksums, source f373d0ec, unchanged signing certificate/package/permissions, increasing version code, and bundled TSD two-key fix.
+- [x] Register pinned CID QmRxddpndBXGWQuKGLg6VJHgDxFr1omNr2doKe7Xex25fS as the required Android update; live feed and installable download verified byte-identical on Dec 6 at 01:22 UTC. Source f373d0ec; extension rebuild and real TSD account scan remain separate pending work.
+
 ## TSD link test fix and publication (Dec 6)
 - [x] Update the cash-out test derivation fixture to include TXC and EVM watch-only account keys.
 - [x] Full suite: 95 files / 882 tests pass; Seeds access-only settings verified through the wallet's signed registry lookup; basic security checks passed; publication requested for mobile.honest.money.
