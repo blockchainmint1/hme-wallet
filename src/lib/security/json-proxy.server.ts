@@ -24,9 +24,9 @@ export async function readBoundedText(source: Request | Response, limit = MAX_JS
   }
 }
 
-export async function forwardJson(target: string, init: RequestInit): Promise<Response> {
+export async function forwardJson(target: string, init: RequestInit, timeoutMs = 10_000): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(target, { ...init, redirect: "manual", signal: controller.signal });
     if (response.status >= 300 && response.status < 400) throw new Error("redirect_not_allowed");

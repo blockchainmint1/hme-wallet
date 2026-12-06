@@ -26,7 +26,7 @@ function targetFrom(request: Request): URL | null {
   }
 }
 
-async function forward(request: Request, init: RequestInit): Promise<Response> {
+async function forward(request: Request, init: RequestInit, timeoutMs?: number): Promise<Response> {
   const target = targetFrom(request);
   if (!target) {
     return new Response(JSON.stringify({ error: "untrusted_url" }), {
@@ -35,7 +35,7 @@ async function forward(request: Request, init: RequestInit): Promise<Response> {
     });
   }
   const { forwardJson } = await import("@/lib/security/json-proxy.server");
-  return forwardJson(target.toString(), init);
+  return forwardJson(target.toString(), init, timeoutMs);
 }
 
 export const Route = createFileRoute("/api/tsd/link")({
@@ -52,7 +52,8 @@ export const Route = createFileRoute("/api/tsd/link")({
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body,
-        });
+        // TSD Swap scans the whole wallet before replying; 10s cut it off mid-link.
+        }, 60_000);
       },
     },
   },
