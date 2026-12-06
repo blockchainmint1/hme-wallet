@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/nectar/link", () => ({
   canonicalJson: (v: unknown) => JSON.stringify(v),
-  deriveWalletKeys: async () => ({ xpubs: { TXC: "xpub-test" } }),
+  deriveWalletKeys: async () => ({ xpubs: { TXC: "xpub-test", EVM: "xpub-evm-test" } }),
 }));
 vi.mock("@/lib/txc/message-sign", () => ({
   signMessageWithSeed: async () => ({ signature: "sig", address: "TaddrIdentity" }),
@@ -21,7 +21,12 @@ import {
   migrateLegacyCashoutKey,
   setCashoutApiKey,
 } from "./api-key";
-import { removeTsdLink, saveTsdLink, submitTsdLink, tsdLinkRemovalClearsKey } from "@/lib/rewards/tsd-link";
+import {
+  removeTsdLink,
+  saveTsdLink,
+  submitTsdLink,
+  tsdLinkRemovalClearsKey,
+} from "@/lib/rewards/tsd-link";
 import { deleteProfileWallet } from "@/lib/txc/storage";
 
 const KEY_A = "tsd_live_AAAAAAAAAAAAAAAAAAAA";
@@ -58,7 +63,13 @@ function setActive(id: string) {
 }
 
 function link(accountId: string, linkedAt: string, keyFp?: string | null) {
-  return { accountId, accountName: accountId, identity: "tsd.honest.money", linkedAt, ...(keyFp !== undefined ? { keyFp } : {}) };
+  return {
+    accountId,
+    accountName: accountId,
+    identity: "tsd.honest.money",
+    linkedAt,
+    ...(keyFp !== undefined ? { keyFp } : {}),
+  };
 }
 
 beforeEach(() => {
@@ -102,7 +113,9 @@ describe("per-wallet cash-out key", () => {
     setActive("pr_b");
     vi.stubGlobal("fetch", async () => {
       setActive("pr_c"); // user switches wallets while the claim is in flight
-      return new Response(JSON.stringify({ api_key: KEY_B, account_id: "acct-1" }), { status: 200 });
+      return new Response(JSON.stringify({ api_key: KEY_B, account_id: "acct-1" }), {
+        status: 200,
+      });
     });
     const res = await submitTsdLink({
       manifest: {
@@ -304,7 +317,10 @@ describe("removing links and wallets", () => {
   it("a hand-pasted key on wallet B survives removing wallet A's link", () => {
     migrated();
     setCashoutApiKey(KEY_A, "default");
-    saveTsdLink(link("acct-a", "2026-11-01T10:00:00.000Z", cashoutKeyFingerprint(KEY_A)), "default");
+    saveTsdLink(
+      link("acct-a", "2026-11-01T10:00:00.000Z", cashoutKeyFingerprint(KEY_A)),
+      "default",
+    );
     setCashoutApiKey(KEY_B, "pr_b"); // pasted by hand, no link records on B
     expect(removeTsdLink("acct-a", "default")).toEqual({ keyCleared: true });
     expect(getCashoutApiKey("default")).toBeNull();

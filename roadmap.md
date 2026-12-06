@@ -1,5 +1,10 @@
 # Roadmap
 
+## TSD link test fix and publication (Dec 6)
+- [x] Update the cash-out test derivation fixture to include TXC and EVM watch-only account keys.
+- [x] Full suite: 95 files / 882 tests pass; Seeds access-only settings verified through the wallet's signed registry lookup; basic security checks passed; publication requested for mobile.honest.money.
+- [ ] Scan a fresh TSD code against a real unlocked wallet — waits on Bobby's fresh code and wallet access.
+
 ## Seeds "move the link to this account" override (Dec 2)
 - [x] Wallet side: red box on Seeds' "linked to another account" refusal, tick + password, signed move request; relay allows it; tests pass. Seeds handoff: docs/Seeds-Move-Link-Handoff-2026-12-02.md.
 - [ ] Seeds builds its side and answers the leftover-balance question — waits on Seeds.
