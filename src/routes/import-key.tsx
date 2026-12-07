@@ -6,7 +6,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { QrScanButton } from "@/components/wallet/QrScanButton";
-import { decodeWif, defaultKindFor, type DecodedWif, type WifAddressKind } from "@/lib/wif/decode";
+import {
+  decodeWif,
+  defaultKindFor,
+  looksLikeEthereumKey,
+  EVM_WALLET_LABEL,
+  EVM_WALLET_URL,
+  type DecodedWif,
+  type WifAddressKind,
+} from "@/lib/wif/decode";
 import { addWifWallet } from "@/lib/wif/store";
 import { createKeyOnlyWallet, hasWallet } from "@/lib/txc/storage";
 import { saveSession } from "@/lib/txc/session-cache";
@@ -65,6 +73,9 @@ function ImportKeyPage() {
       return e instanceof Error ? e.message : "Invalid WIF";
     }
   }, [wif]);
+
+  // An Ethereum key is a sibling app's job, so its error carries a link.
+  const ethKeyLike = useMemo(() => looksLikeEthereumKey(wif), [wif]);
 
   const effectiveKind: WifAddressKind | null = decoded
     ? kind && decoded.addresses[kind]
@@ -160,7 +171,17 @@ function ImportKeyPage() {
         <Card className="mt-5">
           <CardHeader>
             <CardTitle>Private key</CardTitle>
-            <CardDescription>TEXITcoin, IskanderCoin, Litecoin or Dogecoin WIF</CardDescription>
+            <CardDescription>
+              TEXITcoin, IskanderCoin, Litecoin or Dogecoin — Ethereum keys go to{" "}
+              <a
+                className="underline underline-offset-2"
+                href={EVM_WALLET_URL}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {EVM_WALLET_LABEL}
+              </a>
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div>
@@ -179,8 +200,24 @@ function ImportKeyPage() {
                 <QrScanButton onScan={(raw) => setWif(raw.trim())} />
               </div>
               {wifError && (
-                <p className="mt-1 text-xs text-destructive flex items-center gap-1">
-                  <AlertTriangle className="h-3 w-3" /> {wifError}
+                <p className="mt-1 text-xs text-destructive flex items-start gap-1">
+                  <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
+                  <span>
+                    {wifError}
+                    {ethKeyLike && (
+                      <>
+                        {" "}
+                        <a
+                          className="underline underline-offset-2"
+                          href={EVM_WALLET_URL}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open {EVM_WALLET_LABEL}
+                        </a>
+                      </>
+                    )}
+                  </span>
                 </p>
               )}
             </div>

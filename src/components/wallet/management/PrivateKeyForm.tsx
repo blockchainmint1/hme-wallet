@@ -2,7 +2,15 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { api as chainApi } from "@/lib/wif/chain-io";
 import { useWallet } from "@/lib/txc/wallet-context";
-import { decodeWif, defaultKindFor, type DecodedWif, type WifAddressKind } from "@/lib/wif/decode";
+import {
+  decodeWif,
+  defaultKindFor,
+  looksLikeEthereumKey,
+  EVM_WALLET_LABEL,
+  EVM_WALLET_URL,
+  type DecodedWif,
+  type WifAddressKind,
+} from "@/lib/wif/decode";
 import { addWifWallet } from "@/lib/wif/store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,6 +49,9 @@ export function PrivateKeyForm({ desktop = false, add = false }: { desktop?: boo
       return e instanceof Error ? e.message : "Invalid WIF";
     }
   }, [wif]);
+
+  // An Ethereum key is a sibling app's job, so its error carries a link.
+  const ethKeyLike = useMemo(() => looksLikeEthereumKey(wif), [wif]);
 
   // Probe every candidate address so we can preselect the one that actually
   // holds coins. A key imported as native segwit shows a zero balance when the
@@ -154,9 +165,9 @@ export function PrivateKeyForm({ desktop = false, add = false }: { desktop?: boo
       </Link>
       <h1 className="mt-3 text-2xl font-bold">Import private key</h1>
       <p className="mt-1 text-sm text-muted-foreground">
-        Paste a WIF (Wallet Import Format) private key. We detect the network — TXC or ISK — and
-        add it as its own tile. The key is encrypted with your seed and only readable while your
-        wallet is unlocked.
+        Paste a WIF (Wallet Import Format) private key. We detect the network — TEXITcoin,
+        IskanderCoin, Litecoin or Dogecoin — and add it as its own tile. The key is encrypted
+        with your seed and only readable while your wallet is unlocked.
       </p>
 
       <div className="mt-4 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-200 p-3 text-xs">
@@ -170,7 +181,17 @@ export function PrivateKeyForm({ desktop = false, add = false }: { desktop?: boo
       <Card className="mt-5">
         <CardHeader>
           <CardTitle>Private key</CardTitle>
-          <CardDescription>Starts with K/L/5 for TXC · K/L/5 for ISK</CardDescription>
+          <CardDescription>
+            TEXITcoin, IskanderCoin, Litecoin or Dogecoin — Ethereum keys go to{" "}
+            <a
+              className="underline underline-offset-2"
+              href={EVM_WALLET_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {EVM_WALLET_LABEL}
+            </a>
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div>
@@ -189,8 +210,24 @@ export function PrivateKeyForm({ desktop = false, add = false }: { desktop?: boo
               <QrScanButton onScan={(raw) => setWif(raw.trim())} />
             </div>
             {errorMsg && (
-              <p className="mt-1 text-xs text-destructive flex items-center gap-1">
-                <AlertTriangle className="h-3 w-3" /> {errorMsg}
+              <p className="mt-1 text-xs text-destructive flex items-start gap-1">
+                <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
+                <span>
+                  {errorMsg}
+                  {ethKeyLike && (
+                    <>
+                      {" "}
+                      <a
+                        className="underline underline-offset-2"
+                        href={EVM_WALLET_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Open {EVM_WALLET_LABEL}
+                      </a>
+                    </>
+                  )}
+                </span>
               </p>
             )}
           </div>
