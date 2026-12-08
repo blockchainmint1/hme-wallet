@@ -69,11 +69,15 @@ export const TSD_BRIDGE_LATE_DEPOSIT_POLICY: string | null =
   "TSD Swap creates TSD for the amount that actually arrives, even if it is more or less than the order. A payment sent after the order expires is not processed automatically; contact TSD Swap support and it will be reviewed by hand.";
 
 /**
- * Time that must remain on a mint order to pay it. TSD Bridge asks that no
- * payment is made within 1 hour of `expiresAt` (orders last 24 hours); the
- * extra hour covers the confirmation prompt, broadcast and mining.
+ * Time that must remain on a mint order to pay it. INTERIM (auditor, 2026-12-08):
+ * TSD Bridge's written reply of 2026-11-15 says no payment may be made within
+ * 1 hour of `expiresAt`. Member orders are now reported to last 2 hours, but no
+ * written note yet confirms that lifetime or whether the last-hour rule still
+ * applies. Until TSD Bridge states both in writing, the last-hour rule stands:
+ * 60 minutes no-pay window + 10 minutes for broadcast and mining = 70 minutes,
+ * leaving members about 50 minutes to pay a 2-hour order.
  */
-export const MINT_EXPIRY_MARGIN_MS = 30 * 60 * 1000;
+export const MINT_EXPIRY_MARGIN_MS = 70 * 60 * 1000;
 
 /** Gas ceiling used to check the network fee before review (ERC-20 transfer to a fresh address is ~45–70k). */
 export const MINT_TRANSFER_GAS_CEILING = 100_000n;
@@ -241,7 +245,7 @@ const ZERO = "0x0000000000000000000000000000000000000000";
 /**
  * Accept a mint order only if it is exactly what we asked for: same token,
  * chain, amount and TSD recipient, a fresh EVM deposit address that is not
- * this wallet, a token contract or the zero address, and more than 30 minutes
+ * this wallet, a token contract or the zero address, and more than 70 minutes
  * before it expires. Throws a user-readable message otherwise.
  */
 export function verifyMintOrder(
@@ -292,7 +296,7 @@ export function verifyMintOrder(
   const expiresAt = str(res.expiresAt);
   const exp = Date.parse(expiresAt);
   if (!Number.isFinite(exp)) fail("no expiry time");
-  if (exp - now <= MINT_EXPIRY_MARGIN_MS) fail("less than 30 minutes left on the order");
+  if (exp - now <= MINT_EXPIRY_MARGIN_MS) fail("less than 70 minutes left on the order");
 
   return {
     id,
@@ -345,7 +349,7 @@ export function recheckMintOrder(
   if (token && token !== source!.symbol) fail("stablecoin changed");
   const contract = str(order.depositTokenContract);
   if (contract && contract.toLowerCase() !== source!.contract.toLowerCase()) fail("token contract changed");
-  if (!mintOrderStillOpen(str(order.expiresAt), now)) fail("less than 30 minutes left on the order");
+  if (!mintOrderStillOpen(str(order.expiresAt), now)) fail("less than 70 minutes left on the order");
 }
 
 export interface MintLockContext {
@@ -384,7 +388,7 @@ export function confirmLockedMintOrder(
   if (ctx.priorOrders.some((o) => o.orderId !== locked.id && o.depositAddress.toLowerCase() === deposit)) {
     fail("this deposit address was used by an earlier order — try again for a fresh one");
   }
-  if (!mintOrderStillOpen(locked.expiresAt, ctx.now ?? Date.now())) fail("less than 30 minutes left on the order");
+  if (!mintOrderStillOpen(locked.expiresAt, ctx.now ?? Date.now())) fail("less than 70 minutes left on the order");
 }
 
 /** The single ERC-20 transfer that pays a verified mint order. */
