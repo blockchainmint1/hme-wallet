@@ -314,7 +314,7 @@ function MintRoute({ apiKey, sourceId, terms, evmSwapOn, initialAmount, vaultOwn
       const ctx = { ownEvmAddresses: ownEvm, priorOrders: history };
       const expected = { sourceId: source.id, amount: amount.trim(), recipient };
 
-      // Reuse an identical unpaid order with more than 70 minutes left.
+      // Reuse an identical unpaid order with more than 10 minutes left.
       const reusable = findReusableMintOrder(history, { sourceId: source.id, units: units.toString(), recipient, keyFp });
       if (reusable) {
         const locked = lockedFromRecord(reusable);
@@ -644,7 +644,7 @@ function MintRoute({ apiKey, sourceId, terms, evmSwapOn, initialAmount, vaultOwn
                       {TSD_BRIDGE_LATE_DEPOSIT_POLICY ? ` ${TSD_BRIDGE_LATE_DEPOSIT_POLICY}` : ""}
                     </p>
                     <p className="text-xs">
-                      Order {order.locked.id}{order.reused ? " (your open order, reused)" : ""} · open until {new Date(order.locked.expiresAt).toLocaleString()}. Pay before {new Date(Date.parse(order.locked.expiresAt) - MINT_EXPIRY_MARGIN_MS).toLocaleString()} — TSD Swap doesn't process payments in an order's last hour, so the wallet stops allowing payment 70 minutes before it closes.
+                      Order {order.locked.id}{order.reused ? " (your open order, reused)" : ""} · open until {new Date(order.locked.expiresAt).toLocaleString()}. Pay before {new Date(Date.parse(order.locked.expiresAt) - MINT_EXPIRY_MARGIN_MS).toLocaleString()} — the wallet stops allowing payment 10 minutes before the order closes, so the payment has time to confirm.
                       The wallet checks the order again right before signing and only signs this exact transfer on the {source.symbol} contract{" "}
                       <span className="font-mono">{source.contract.slice(0, 6)}…{source.contract.slice(-4)}</span>.
                     </p>
