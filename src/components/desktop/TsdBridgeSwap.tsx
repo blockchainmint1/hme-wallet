@@ -313,7 +313,7 @@ function MintRoute({ apiKey, sourceId, terms, evmSwapOn, initialAmount, vaultOwn
       const ctx = { ownEvmAddresses: ownEvm, priorOrders: history };
       const expected = { sourceId: source.id, amount: amount.trim(), recipient };
 
-      // Reuse an identical unpaid order with more than two hours left.
+      // Reuse an identical unpaid order with more than 30 minutes left.
       const reusable = findReusableMintOrder(history, { sourceId: source.id, units: units.toString(), recipient, keyFp });
       if (reusable) {
         const locked = lockedFromRecord(reusable);

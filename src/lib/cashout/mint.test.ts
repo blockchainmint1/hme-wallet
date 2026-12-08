@@ -26,6 +26,7 @@ function txcAddr(fill: number): string {
 
 const NOW = Date.parse("2026-11-15T12:00:00Z");
 const HOUR = 60 * 60_000;
+const MIN = 60_000;
 const RECIPIENT = txcAddr(7);
 const OWN_EVM = "0x1111111111111111111111111111111111111111";
 const DEPOSIT = "0x2222222222222222222222222222222222222222";
@@ -104,11 +105,19 @@ describe("verifyMintOrder", () => {
     ["fee missing", { mintFeeBps: undefined, feeBps: undefined }],
     // On mint orders `feeBps` describes cash-outs (TSD Bridge, 2026-11-15); only mintFeeBps counts.
     ["only the cash-out fee field", { mintFeeBps: undefined, feeBps: 0 }],
-    ["two hours or less left", { expiresAt: new Date(NOW + 2 * HOUR).toISOString() }],
+    ["30 minutes or less left", { expiresAt: new Date(NOW + 30 * MIN).toISOString() }],
+    ["29 minutes left", { expiresAt: new Date(NOW + 29 * MIN).toISOString() }],
   ];
   for (const [name, over] of bad) {
     it(`refuses: ${name}`, () => expect(() => verifyMintOrder(req, reply(over), ctx)).toThrow(/Nothing was sent/));
   }
+});
+
+describe("TSD Bridge two-hour member orders", () => {
+  it("accepts a fresh order with two hours minus a few seconds left", () => {
+    const fresh = reply({ expiresAt: new Date(NOW + 2 * HOUR - 5_000).toISOString() });
+    expect(() => verifyMintOrder(req, fresh, ctx)).not.toThrow();
+  });
 });
 
 describe("recheckMintOrder", () => {
@@ -116,9 +125,9 @@ describe("recheckMintOrder", () => {
   it("passes while the order is unchanged and open", () => {
     expect(() => recheckMintOrder(locked, reply(), NOW + HOUR)).not.toThrow();
   });
-  it("refuses once two hours or less are left (TSD Bridge: never pay in the last hour)", () => {
-    expect(() => recheckMintOrder(locked, reply(), NOW + 22 * HOUR - 1)).not.toThrow();
-    expect(() => recheckMintOrder(locked, reply(), NOW + 22 * HOUR)).toThrow(/less than two hours/);
+  it("refuses once 30 minutes or less are left", () => {
+    expect(() => recheckMintOrder(locked, reply(), NOW + 24 * HOUR - 31 * MIN)).not.toThrow();
+    expect(() => recheckMintOrder(locked, reply(), NOW + 24 * HOUR - 29 * MIN)).toThrow(/less than 30 minutes/);
   });
   it("refuses a changed deposit, amount, status or order", () => {
     expect(() => recheckMintOrder(locked, reply({ depositAddress: "0x3333333333333333333333333333333333333333" }), NOW)).toThrow(/deposit address/);
@@ -229,7 +238,7 @@ describe("confirmLockedMintOrder (device check)", () => {
     expect(() => confirmLockedMintOrder(locked, { ...want, amount: "250.6" }, lctx)).toThrow(/amount/);
     expect(() => confirmLockedMintOrder(locked, { ...want, recipient: txcAddr(9) }, lctx)).toThrow(/recipient/);
     expect(() => confirmLockedMintOrder({ ...locked, tokenContract: USDT_BY_CHAIN.eth.address }, want, lctx)).toThrow(/contract/);
-    expect(() => confirmLockedMintOrder(locked, want, { ...lctx, now: NOW + 22 * HOUR })).toThrow(/two hours/);
+    expect(() => confirmLockedMintOrder(locked, want, { ...lctx, now: NOW + 24 * HOUR - 29 * MIN })).toThrow(/30 minutes/);
   });
 });
 
@@ -250,9 +259,9 @@ describe("local mint history", () => {
     expect(rec).toMatchObject({ chain: "ethereum", tokenContract: usdc.contract, units: "250500000", recipient: RECIPIENT, depositAddress: DEPOSIT, state: "reviewed" });
     expect(lockedFromRecord(rec)).toEqual(locked);
   });
-  it("reuses an identical unpaid order with more than two hours left", () => {
-    expect(findReusableMintOrder([rec], want, NOW + 21 * HOUR)?.orderId).toBe(locked.id);
-    expect(findReusableMintOrder([rec], want, NOW + 22 * HOUR)).toBeNull();
+  it("reuses an identical unpaid order with more than 30 minutes left", () => {
+    expect(findReusableMintOrder([rec], want, NOW + 24 * HOUR - 31 * MIN)?.orderId).toBe(locked.id);
+    expect(findReusableMintOrder([rec], want, NOW + 24 * HOUR - 29 * MIN)).toBeNull();
   });
   it("never reuses a different amount, recipient, key, or an abandoned or paid order", () => {
     expect(findReusableMintOrder([rec], { ...want, units: "250000000" }, NOW)).toBeNull();
