@@ -1,11 +1,17 @@
 # Roadmap
 
+## Android release 0.1.202612100158 (Dec 10)
+- [x] Download and unpack GitHub run 48451882507 / artifact 16357561680; archive and APK checksums match. Source af90d55ce913269e1cb7b53fc04136ff826d9d8c; valid unchanged signing identity, unchanged package/permissions, increasing version code, not debuggable.
+- [x] Verify the full-device erase, five-tap warning, add-not-replace private-key import and 10-minute TSD order margin inside the APK. Pin and register as the required Android update; live feed and download verified byte-identical at 02:04 UTC.
+- [ ] Physical Android installation and real-wallet checks — waits on Bobby's device and unlocked wallet.
+
 ## TSD order window, start-over wipe, private-key import (Dec 8–10)
 - [x] TSD order window: 10-minute margin per TSD Bridge's written reply; constant comment, refusal wording, tests (9 vs 11 minutes) and cash-out AGENTS.md all state the rule in force. Live at 707fe070.
 - [x] Start over: bold red five-tap link, then the erase. The wipe now removes every stored key except theme, phone view and the stale-build banner, so an unprefixed first wallet's Vault pairing can no longer reach the next Cold Storage wallet. 892 tests; f4877174.
 - [x] Private-key import adds a new wallet beside the existing one instead of replacing it; a wrong password writes nothing. 895 tests; be23a1bf plus auditor note 25e7784b.
 - [x] Published and verified live at 25e7784b: served code carries the erase sweep with its three kept settings, the "ERASE ALL" dialog, and the "Add key-only wallet" wording. Deep security scan finished with no critical findings, only the two known warnings.
-- [ ] APK and extension rebuilds so the phone app and browser extension carry the Dec 8–10 fixes — waits on Bobby's GitHub Actions build.
+- [x] Android rebuilt and distributed as required update 0.1.202612100158 with the Dec 8–10 fixes.
+- [ ] Browser extension rebuild with the Dec 8–10 fixes — remains separate from this APK distribution.
 - [ ] Real-wallet checks: one small USDC → TSD buy under the 10-minute margin, a fresh TSD code scan, and a tiny Vault gather plus two-batch Send to many — waits on Bobby's unlocked wallet.
 
 ## Android release 0.1.202612060115 (Dec 6)
