@@ -1,5 +1,13 @@
 # Roadmap
 
+## TSD order window, start-over wipe, private-key import (Dec 8–10)
+- [x] TSD order window: 10-minute margin per TSD Bridge's written reply; constant comment, refusal wording, tests (9 vs 11 minutes) and cash-out AGENTS.md all state the rule in force. Live at 707fe070.
+- [x] Start over: bold red five-tap link, then the erase. The wipe now removes every stored key except theme, phone view and the stale-build banner, so an unprefixed first wallet's Vault pairing can no longer reach the next Cold Storage wallet. 892 tests; f4877174.
+- [x] Private-key import adds a new wallet beside the existing one instead of replacing it; a wrong password writes nothing. 895 tests; be23a1bf plus auditor note 25e7784b.
+- [x] Published and verified live at 25e7784b: served code carries the erase sweep with its three kept settings, the "ERASE ALL" dialog, and the "Add key-only wallet" wording. Deep security scan finished with no critical findings, only the two known warnings.
+- [ ] APK and extension rebuilds so the phone app and browser extension carry the Dec 8–10 fixes — waits on Bobby's GitHub Actions build.
+- [ ] Real-wallet checks: one small USDC → TSD buy under the 10-minute margin, a fresh TSD code scan, and a tiny Vault gather plus two-batch Send to many — waits on Bobby's unlocked wallet.
+
 ## Android release 0.1.202612060115 (Dec 6)
 - [x] Download GitHub artifact 15962449149 from run 47592072791; verify archive/APK checksums, source f373d0ec, unchanged signing certificate/package/permissions, increasing version code, and bundled TSD two-key fix.
 - [x] Register pinned CID QmRxddpndBXGWQuKGLg6VJHgDxFr1omNr2doKe7Xex25fS as the required Android update; live feed and installable download verified byte-identical on Dec 6 at 01:22 UTC. Source f373d0ec; extension rebuild and real TSD account scan remain separate pending work.
