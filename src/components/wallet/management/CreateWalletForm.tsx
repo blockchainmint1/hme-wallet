@@ -1,7 +1,8 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { generateMnemonic, generateMnemonicFromUserEntropy } from "@/lib/txc/wallet";
-import { managedSeedPassword, saveManagedSeedWallet } from "@/lib/txc/managed-seed-save";
+import { WALLET_EXISTS_MESSAGE, managedSeedPassword, saveManagedSeedWallet } from "@/lib/txc/managed-seed-save";
+import { StartOverButton } from "@/components/wallet/StartOverDialog";
 import { saveSession } from "@/lib/txc/session-cache";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { Button } from "@/components/ui/button";
@@ -379,7 +380,13 @@ export function CreateWalletForm({ desktop = false, add = false }: { desktop?: b
 
             {error && (
               <div className="flex items-start gap-2 text-sm text-destructive">
-                <AlertTriangle className="h-4 w-4 mt-0.5" /> {error}
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                <div>
+                  {error}
+                  {error === WALLET_EXISTS_MESSAGE && (
+                    <div className="mt-2"><StartOverButton onErased={() => setError(null)} className="font-semibold underline underline-offset-2" /></div>
+                  )}
+                </div>
               </div>
             )}
 

@@ -4,6 +4,7 @@ import { Fingerprint } from "lucide-react";
 import { hasWallet } from "@/lib/txc/storage";
 import { downloadExtensionZip } from "@/lib/extension-download";
 import { useWallet } from "@/lib/txc/wallet-context";
+import { StartOverButton } from "@/components/wallet/StartOverDialog";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -249,6 +250,9 @@ function Home() {
                 </a>
               </div>
             </form>
+            <div className="mt-4 text-center">
+              <StartOverButton onErased={() => { setExists(false); setError(null); setPassword(""); }} />
+            </div>
           </CardContent>
         </Card>
       ) : (

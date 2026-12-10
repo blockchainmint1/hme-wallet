@@ -63,6 +63,9 @@ Registry/Hub use ecosystem-credential.server (current per-site HME convention); 
 - Read nested AGENTS.md in security, chains, vault-link, thorchain, card and txc before edits; shared rules cover all builds.
 - Card PIN verification and payment reservation run atomically in the database; why: concurrent taps cannot race limits or lockout.
 
+## Forgotten password
+- Start over erases all device wallets (one shared password); three ticks + typed ERASE ALL. Why: none can be kept.
+
 ## Settings scope (app-wide vs per-wallet)
 - Chains, EVM token catalog and token-spam visibility are device-wide; migrate copy-only, never touching profiles/envelopes. Why: choices follow wallets safely.
 - Key-tied features, address prefs, watch-only, WIF, delegate/Seeds, card, Vault and labels remain profile-scoped. Why: key-bound settings cannot leak across wallets.

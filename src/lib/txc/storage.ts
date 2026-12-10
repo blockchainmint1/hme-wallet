@@ -389,6 +389,31 @@ export function deleteProfileWallet(profileId: string): void {
 }
 
 /**
+ * Forgotten-password "start over": erase EVERY wallet on this device (all
+ * profiles share one password, so none can be kept). Funds stay on the
+ * blockchain; only seed phrases restore them. Returns how many were erased.
+ */
+export function eraseAllWalletsOnDevice(): number {
+  if (typeof window === "undefined") return 0;
+  const ids = Array.from(new Set([DEFAULT_PROFILE_ID, ...listProfileIds()]));
+  let erased = 0;
+  for (const id of ids) {
+    if (loadEnvelope(id)) erased++;
+    deleteProfileWallet(id);
+  }
+  // Sweep envelopes the profile list lost track of, so none survive unseen.
+  const s = window.localStorage;
+  const orphans: string[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const k = s.key(i);
+    if (k && k.startsWith("p:") && k.endsWith(`:${STORAGE_KEY}`)) orphans.push(k.slice(2, -(STORAGE_KEY.length + 1)));
+  }
+  for (const id of orphans) { erased++; purgeProfileStorage(id); unregisterProfile(id); }
+  setActiveProfileId(DEFAULT_PROFILE_ID);
+  return erased;
+}
+
+/**
  * Rename the stored wallet without re-encrypting. The label is metadata
  * only — the encrypted seed material is untouched.
  */

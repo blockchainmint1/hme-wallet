@@ -10,6 +10,7 @@ import type { BIP32Interface } from "bip32";
 import { rootFromSeed, seedFromMnemonic } from "./wallet";
 import {
   deleteWallet,
+  eraseAllWalletsOnDevice,
   getActiveProfileId,
   listWalletProfiles,
   renameStoredWallet,
@@ -40,6 +41,8 @@ interface WalletContextValue {
   unlock: (password: string) => Promise<boolean>;
   lock: () => void;
   forget: () => void;
+  /** Forgotten password: erase every wallet on this device. */
+  eraseAll: () => Promise<void>;
   loadFromMemory: (w: UnlockedWallet) => Promise<void>;
   rename: (label: string) => void;
   /** Switch the primary derivation branch (all paths stay scanned). */
@@ -171,6 +174,17 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     refreshProfiles();
   }, [refreshProfiles]);
 
+  const eraseAll = useCallback(async () => {
+    eraseAllWalletsOnDevice();
+    clearSession();
+    clearWalletTraces();
+    setUnlocked(null);
+    setRoot(null);
+    clearSensitiveSeed();
+    try { const { disableBiometric } = await import("@/lib/native/biometric"); await disableBiometric(); } catch { /* fingerprint store may not exist */ }
+    refreshProfiles();
+  }, [refreshProfiles, clearSensitiveSeed]);
+
 
   const rename = useCallback((label: string) => {
     renameStoredWallet(label);
@@ -286,6 +300,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       unlock,
       lock,
       forget,
+      eraseAll,
       loadFromMemory,
       rename,
       setKind,
@@ -302,6 +317,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       unlock,
       lock,
       forget,
+      eraseAll,
       loadFromMemory,
       rename,
       setKind,

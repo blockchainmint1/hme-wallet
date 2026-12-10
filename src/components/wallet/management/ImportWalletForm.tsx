@@ -7,7 +7,8 @@ import {
   rootFromSeed,
   deriveAddress,
 } from "@/lib/txc/wallet";
-import { managedSeedPassword, saveManagedSeedWallet } from "@/lib/txc/managed-seed-save";
+import { WALLET_EXISTS_MESSAGE, managedSeedPassword, saveManagedSeedWallet } from "@/lib/txc/managed-seed-save";
+import { StartOverButton } from "@/components/wallet/StartOverDialog";
 import { saveSession } from "@/lib/txc/session-cache";
 import { assessPassword } from "@/lib/security/password-strength";
 import { useWallet } from "@/lib/txc/wallet-context";
@@ -547,7 +548,12 @@ export function ImportWalletForm({ desktop = false, add = false }: { desktop?: b
                 className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
               >
                 <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
-                <div>{error}</div>
+                <div>
+                  {error}
+                  {error === WALLET_EXISTS_MESSAGE && (
+                    <div className="mt-2"><StartOverButton onErased={() => setError(null)} className="font-semibold underline underline-offset-2" /></div>
+                  )}
+                </div>
               </div>
             )}
 
