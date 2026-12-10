@@ -186,17 +186,15 @@ export async function saveWallet(
 }
 
 /**
- * Create and persist a seed-free ("key-only") wallet. There is no BIP39
- * mnemonic: we store a random 32-byte anchor, encrypted with the user's
- * password, which is used solely to derive the wrapping key for imported WIF
- * private keys. Everything else about the wallet lifecycle stays the same.
+ * Build a seed-free ("key-only") wallet. There is no BIP39 mnemonic: a random
+ * 32-byte anchor is used solely to derive the wrapping key for imported WIF
+ * private keys. This only BUILDS — the caller saves (saveManagedSeedWallet,
+ * which puts it in a new profile when a wallet already exists), so importing a
+ * key can never write over an existing wallet.
  */
-export async function createKeyOnlyWallet(
-  password: string,
-  label = "Imported keys",
-): Promise<UnlockedWallet> {
+export function buildKeyOnlyWallet(label = "Imported keys"): UnlockedWallet {
   const anchorBytes = crypto.getRandomValues(new Uint8Array(32));
-  const unlocked: UnlockedWallet = {
+  return {
     mnemonic: "",
     passphrase: "",
     kind: "bip84",
@@ -204,8 +202,23 @@ export async function createKeyOnlyWallet(
     mode: "keyonly",
     anchor: b64encode(anchorBytes),
   };
-  await saveWallet(unlocked, password);
-  return unlocked;
+}
+
+/**
+ * Add a key-only wallet ALONGSIDE the wallet already on this device. The typed
+ * password must first unlock that existing wallet (every wallet here shares one
+ * password), then the new one is stored in its own profile. Nothing is ever
+ * written over an existing envelope, and a wrong password writes nothing.
+ */
+export async function addKeyOnlyWalletAlongside(
+  wallet: UnlockedWallet,
+  password: string,
+): Promise<string> {
+  if (!loadEnvelope()) throw new Error("No wallet is on this device yet.");
+  const ok = await unlockWallet(password);
+  if (!ok) throw new Error("That password doesn't match the wallet already on this device.");
+  await saveWalletToNewProfile(wallet, password);
+  return password;
 }
 
 /**

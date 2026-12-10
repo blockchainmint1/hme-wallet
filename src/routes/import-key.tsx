@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,7 +16,8 @@ import {
   type WifAddressKind,
 } from "@/lib/wif/decode";
 import { addWifWallet } from "@/lib/wif/store";
-import { createKeyOnlyWallet, hasWallet } from "@/lib/txc/storage";
+import { addKeyOnlyWalletAlongside, buildKeyOnlyWallet, listWalletProfiles } from "@/lib/txc/storage";
+import { saveManagedSeedWallet } from "@/lib/txc/managed-seed-save";
 import { saveSession } from "@/lib/txc/session-cache";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { assessPassword } from "@/lib/security/password-strength";
@@ -35,7 +36,7 @@ export const Route = createFileRoute("/import-key")({
       { property: "og:title", content: "Import a private key — HME Wallet" },
       {
         property: "og:description",
-        content: "Set up an HME wallet from a WIF private key. No seed phrase required.",
+        content: "Set up a wallet from a WIF private key. No seed phrase required.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
@@ -54,6 +55,13 @@ function ImportKeyPage() {
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Does this device already hold a wallet? Read after hydration, never during
+  // the server render, so the two renders agree.
+  const [existing, setExisting] = useState(false);
+
+  useEffect(() => {
+    setExisting(listWalletProfiles().length > 0);
+  }, []);
 
   const decoded = useMemo<DecodedWif | null>(() => {
     if (!wif.trim()) return null;
@@ -84,7 +92,10 @@ function ImportKeyPage() {
     : null;
 
   const verdict = assessPassword(password);
-  const overwriting = typeof window !== "undefined" && hasWallet();
+  // A wallet already exists: this key becomes a NEW wallet next to it, and the
+  // password typed below must match the one that wallet uses. Nothing is
+  // ever replaced.
+  const adding = existing;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -94,21 +105,32 @@ function ImportKeyPage() {
       setError("Selected address type isn't available for this key.");
       return;
     }
-    if (!verdict.ok) {
-      setError(verdict.message);
-      return;
-    }
-    if (password !== confirm) {
-      setError("Passwords don't match.");
-      return;
+    // Decide add-versus-first-wallet from live storage at submit time, never
+    // from state captured when the form mounted.
+    const add = listWalletProfiles().length > 0;
+    if (!add) {
+      if (!verdict.ok) {
+        setError(verdict.message);
+        return;
+      }
+      if (password !== confirm) {
+        setError("Passwords don't match.");
+        return;
+      }
     }
     setBusy(true);
     setError(null);
     try {
-      const unlocked = await createKeyOnlyWallet(password, label.trim() || "Imported keys");
+      const wallet = buildKeyOnlyWallet(label.trim() || "Imported keys");
+      // Adding verifies the typed password against the wallet already here and
+      // then stores the new one in its own profile; a first wallet on a clean
+      // device keeps the password just typed.
+      const usedPassword = add
+        ? await addKeyOnlyWalletAlongside(wallet, password)
+        : await saveManagedSeedWallet(wallet, false, false, password);
       // Derive the same anchor root the context will hold, so the WIF is
       // encrypted with the wallet's wrapping key from the very first save.
-      const bin = atob(unlocked.anchor ?? "");
+      const bin = atob(wallet.anchor ?? "");
       const anchor = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) anchor[i] = bin.charCodeAt(i);
       const root = rootFromSeed(anchor);
@@ -123,11 +145,11 @@ function ImportKeyPage() {
         },
         root,
       );
-      await loadFromMemory(unlocked);
+      await loadFromMemory(wallet);
       // Cache the password with the new session so a full page reload right
       // after importing keys doesn't hit the lock screen.
-      await saveSession(unlocked, password);
-      toast.success("Key-only wallet created");
+      await saveSession(wallet, usedPassword);
+      toast.success(add ? "Key-only wallet added" : "Key-only wallet created");
       await navigate({ to: "/wallet" });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Import failed");
@@ -157,12 +179,13 @@ function ImportKeyPage() {
         </div>
       </div>
 
-      {overwriting && (
-        <div className="mt-3 flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 text-destructive p-3 text-xs">
-          <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+      {adding && (
+        <div className="mt-3 flex items-start gap-2 rounded-md border border-primary/40 bg-primary/10 p-3 text-xs">
+          <ShieldAlert className="h-4 w-4 mt-0.5 shrink-0" />
           <div>
-            There is already a wallet on this device. Continuing replaces it. Back up its seed
-            phrase first.
+            This device already holds a wallet. Your key will be added as a{" "}
+            <strong>new wallet next to it</strong> — nothing that exists now is replaced — and it
+            uses the same password, so enter that password below.
           </div>
         </div>
       )}
@@ -282,9 +305,11 @@ function ImportKeyPage() {
 
         <Card className="mt-4">
           <CardHeader>
-            <CardTitle>Wallet password</CardTitle>
+            <CardTitle>{adding ? "Your wallet password" : "Wallet password"}</CardTitle>
             <CardDescription>
-              Encrypts the private key on this device. It cannot be recovered if you forget it.
+              {adding
+                ? "Confirms the password the wallet on this device uses. Your new wallet will use the same one."
+                : "Encrypts the private key on this device. It cannot be recovered if you forget it."}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -298,42 +323,54 @@ function ImportKeyPage() {
                 className="mt-1"
                 autoComplete="new-password"
               />
-              {password && !verdict.ok && (
+              {!adding && password && !verdict.ok && (
                 <p className="mt-1 text-xs text-destructive">{verdict.message}</p>
               )}
-              {password && verdict.ok && (
+              {!adding && password && verdict.ok && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   Strength: <span className="text-foreground">{verdict.label}</span>
                 </p>
               )}
             </div>
-            <div>
-              <Label htmlFor="pw2">Confirm password</Label>
-              <Input
-                id="pw2"
-                type="password"
-                value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
-                className="mt-1"
-                autoComplete="new-password"
-              />
-            </div>
-
-            {error && (
-              <div className="text-sm text-destructive flex items-center gap-1">
-                <AlertTriangle className="h-4 w-4" /> {error}
+            {!adding && (
+              <div>
+                <Label htmlFor="pw2">Confirm password</Label>
+                <Input
+                  id="pw2"
+                  type="password"
+                  value={confirm}
+                  onChange={(e) => setConfirm(e.target.value)}
+                  className="mt-1"
+                  autoComplete="new-password"
+                />
               </div>
             )}
-
-            <Button
-              type="submit"
-              className="w-full"
-              disabled={busy || !decoded || !effectiveKind || !password || !confirm}
-            >
-              {busy ? "Creating..." : "Create key-only wallet"}
-            </Button>
           </CardContent>
         </Card>
+
+        {error && (
+          <div className="mt-4 text-sm text-destructive flex items-center gap-1">
+            <AlertTriangle className="h-4 w-4" /> {error}
+          </div>
+        )}
+
+        <Button
+          type="submit"
+          className="mt-4 w-full"
+          disabled={
+            busy ||
+            !decoded ||
+            !effectiveKind ||
+            !password ||
+            (!adding && !confirm)
+          }
+        >
+          {busy
+            ? "Saving..."
+            : adding
+              ? "Add key-only wallet"
+              : "Create key-only wallet"}
+        </Button>
       </form>
     </main>
   );
