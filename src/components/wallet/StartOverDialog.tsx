@@ -20,16 +20,26 @@ export const START_OVER_PHRASE = "ERASE ALL";
  * password, so starting over erases all of them. Funds stay on the
  * blockchain; only each wallet's seed phrase brings it back.
  */
+export const START_OVER_TAPS = 5;
+
 export function StartOverButton({ onErased, className }: { onErased?: () => void; className?: string }) {
   const [open, setOpen] = useState(false);
+  const [taps, setTaps] = useState(0);
+  const left = START_OVER_TAPS - taps;
+  function tap() {
+    const next = taps + 1;
+    if (next >= START_OVER_TAPS) { setTaps(0); setOpen(true); }
+    else setTaps(next);
+  }
   return (
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
-        className={className ?? "text-xs text-muted-foreground underline underline-offset-2 hover:text-destructive"}
+        onClick={tap}
+        className={className ?? "text-sm font-bold text-red-600 underline underline-offset-2 hover:text-red-500 dark:text-red-500"}
       >
         Forgot your password? Erase this device and start over
+        {taps > 0 && <span className="block text-xs font-semibold">Tap {left} more time{left === 1 ? "" : "s"} to continue</span>}
       </button>
       <StartOverDialog open={open} onOpenChange={setOpen} onErased={onErased} />
     </>
