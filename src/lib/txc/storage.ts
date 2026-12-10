@@ -409,9 +409,26 @@ export function eraseAllWalletsOnDevice(): number {
     if (k && k.startsWith("p:") && k.endsWith(`:${STORAGE_KEY}`)) orphans.push(k.slice(2, -(STORAGE_KEY.length + 1)));
   }
   for (const id of orphans) { erased++; purgeProfileStorage(id); unregisterProfile(id); }
+  // Start over means a clean device: the first wallet's data has no profile
+  // prefix, so remove every remaining key except harmless display choices.
+  // (A leftover unprefixed Vault pairing would hand the next Cold Storage
+  // wallet the previous owner's receive addresses.)
+  const rest: string[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const k = s.key(i);
+    if (k && !ERASE_KEEP_KEYS.has(k)) rest.push(k);
+  }
+  for (const k of rest) s.removeItem(k);
   setActiveProfileId(DEFAULT_PROFILE_ID);
   return erased;
 }
+
+/** Device cosmetics that survive "Start over": theme, phone view, stale-build banner. */
+export const ERASE_KEEP_KEYS: ReadonlySet<string> = new Set([
+  "txc.theme",
+  "hm.view.phone",
+  "hme.staleBannerDismissedFor",
+]);
 
 /**
  * Rename the stored wallet without re-encrypting. The label is metadata

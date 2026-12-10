@@ -64,7 +64,7 @@ Registry/Hub use ecosystem-credential.server (current per-site HME convention); 
 - Card PIN verification and payment reservation run atomically in the database; why: concurrent taps cannot race limits or lockout.
 
 ## Forgotten password
-- Start over erases all device wallets (one shared password); three ticks + typed ERASE ALL. Why: none can be kept.
+- Start over erases all wallets, then every key but ERASE_KEEP_KEYS; 5 taps, 3 ticks, ERASE ALL. Why: unprefixed first-wallet data (Vault pairing) leaks.
 
 ## Settings scope (app-wide vs per-wallet)
 - Chains, EVM token catalog and token-spam visibility are device-wide; migrate copy-only, never touching profiles/envelopes. Why: choices follow wallets safely.

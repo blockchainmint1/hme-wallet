@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { eraseAllWalletsOnDevice, hasWallet, listWalletProfiles } from "./storage";
+import { ERASE_KEEP_KEYS, eraseAllWalletsOnDevice, hasWallet, listWalletProfiles } from "./storage";
 import { registerProfile, setActiveProfileId } from "@/lib/profiles";
 
 const env = (label: string) => JSON.stringify({ v: 1, salt: "AA==", iv: "AA==", ciphertext: "AA==", label });
@@ -36,5 +36,19 @@ describe("forgotten-password start over", () => {
     expect(listWalletProfiles()).toHaveLength(0);
     expect(hasWallet()).toBe(false);
     expect(localStorage.getItem("p:abc:some.pref")).toBeNull();
+  });
+
+  it("leaves only the cosmetic allowlist behind, including the first wallet's unprefixed data", () => {
+    localStorage.setItem("txc.wallet.v1", env("Main"));
+    registerProfile("default");
+    registerProfile("abc");
+    localStorage.setItem("p:abc:txc.wallet.v1", env("Savings"));
+    for (const k of ["txc.vault.pairing", "txc.contacts", "txc.history", "txc.imported.keys", "hm.xpub-links", "txc.broadcast.journal", "random.other"]) localStorage.setItem(k, "x");
+    for (const k of ERASE_KEEP_KEYS) localStorage.setItem(k, "keep");
+    eraseAllWalletsOnDevice();
+    const left = [...localStorage.data.keys()].filter((k) => localStorage.getItem(k) !== null);
+    const allowedExtra = new Set<string>();
+    expect(left.filter((k) => !ERASE_KEEP_KEYS.has(k) && !allowedExtra.has(k) )).toEqual([]);
+    for (const k of ERASE_KEEP_KEYS) expect(localStorage.getItem(k)).toBe("keep");
   });
 });
