@@ -13,7 +13,7 @@
  *
  * Available on all supported platforms when a cash-out key is configured.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDownUp, ChevronDown, Loader2, TriangleAlert } from "lucide-react";
@@ -103,8 +103,18 @@ export function TsdCashoutPanel({ amount, apiKey, refundAddress, ownAddresses, o
 
   // If TSD Swap already has a payout address on file, prefer it and don't
   // silently redirect the money to a different wallet.
+  // Prefill at most once, and never over something the member typed, pasted,
+  // scanned or picked — a late or repeated load must not swap the address.
+  const prefilled = useRef(false);
+  const userEdited = useRef(false);
+  const editPayout = (v: string) => {
+    userEdited.current = true;
+    setPayout(v);
+  };
   useEffect(() => {
     const saved = account.data?.payoutAddress;
+    if (prefilled.current || userEdited.current) return;
+    if (account.data) prefilled.current = true;
     if (saved && ETH_ADDRESS_RE.test(saved)) {
       setPayout(saved);
       setUseOwnWallet(saved.toLowerCase() === (ownEvmAddress ?? "").toLowerCase());
@@ -263,7 +273,11 @@ export function TsdCashoutPanel({ amount, apiKey, refundAddress, ownAddresses, o
             <label className="flex items-start gap-3 rounded-md border border-border/60 bg-muted/30 p-3">
               <Checkbox
                 checked={useOwnWallet}
-                onCheckedChange={(v) => setUseOwnWallet(v === true)}
+                onCheckedChange={(v) => {
+                  userEdited.current = true;
+                  setUseOwnWallet(v === true);
+                }}
+                disabled={account.isLoading}
                 className="mt-0.5"
               />
               <span className="min-w-0 flex-1 text-sm">
@@ -281,14 +295,15 @@ export function TsdCashoutPanel({ amount, apiKey, refundAddress, ownAddresses, o
                 <Input
                   id="cashout-payout"
                   value={payout}
-                  onChange={(e) => setPayout(e.target.value)}
-                  placeholder="0x…"
+                  onChange={(e) => editPayout(e.target.value)}
+                  disabled={account.isLoading}
+                  placeholder={account.isLoading ? "Loading your account…" : "0x…"}
                   className="flex-1 font-mono"
                   autoComplete="off"
                   spellCheck={false}
                 />
-                <QrScanButton onScan={(raw) => setPayout(parseWalletUri(raw).address)} />
-                <AddressBookButton chain="eth" onPick={(a) => setPayout(a)} />
+                <QrScanButton onScan={(raw) => editPayout(parseWalletUri(raw).address)} />
+                <AddressBookButton chain="eth" onPick={(a) => editPayout(a)} />
               </div>
               <p className="text-xs text-muted-foreground">
                 Must be a wallet you control on Ethereum mainnet. Exchange deposit addresses can
