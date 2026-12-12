@@ -476,6 +476,20 @@ export function hasWallet(): boolean {
   return loadEnvelope() !== null;
 }
 
+export type WalletStartupState = "empty" | "present" | "unreadable";
+
+/**
+ * Startup must never mistake an unreadable saved wallet for a clean device.
+ * Storage access errors deliberately propagate so the home page can refuse
+ * to show create/import choices until the member retries.
+ */
+export function readWalletStartupState(): WalletStartupState {
+  if (typeof window === "undefined") return "unreadable";
+  const raw = localStorage.getItem(walletKey());
+  if (!raw) return "empty";
+  return loadEnvelope() === null ? "unreadable" : "present";
+}
+
 /* -------------------------------------------------------------------------
  * Profiles (multi-seed vaults)
  * ---------------------------------------------------------------------- */

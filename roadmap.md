@@ -1,5 +1,10 @@
 # Roadmap
 
+## Saved-wallet startup check (Dec 12)
+- [x] Reproduced the first-load fresh-setup flash with a saved wallet: the home page initially assumed no wallet, then corrected itself after hydration.
+- [x] Create/import now wait for a proven empty device; unreadable/damaged storage offers retry instead. Four regression tests plus delayed-hydration browser checks cover saved, empty, damaged and blocked storage, and a real encrypted disposable wallet still unlocks. 946 tests pass.
+- [ ] Independent auditor approval, then publication; APK/extension rebuilds follow the same shared source.
+
 ## Browser BTC/LTC/DOGE balance refusals (Dec 12)
 - [x] Auditor revision: accept exact Sec-Fetch-Site: same-origin; retain no-referrer and existing native/extension Origin checks. No limiter removed (UTXO route has none; EVM limiter remains untouched).
 - [x] Reject incomplete coin scans; missing phone balances show Unavailable, and account/history failures show a retry message.

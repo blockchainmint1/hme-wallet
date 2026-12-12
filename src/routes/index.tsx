@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Fingerprint } from "lucide-react";
-import { hasWallet } from "@/lib/txc/storage";
+import { readWalletStartupState, type WalletStartupState } from "@/lib/txc/storage";
 import { downloadExtensionZip } from "@/lib/extension-download";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { StartOverButton } from "@/components/wallet/StartOverDialog";
@@ -57,7 +57,8 @@ export const Route = createFileRoute("/")({
 function Home() {
   const navigate = useNavigate();
   const { unlock, unlocked } = useWallet();
-  const [exists, setExists] = useState(false);
+  const [walletState, setWalletState] = useState<WalletStartupState | "checking">("checking");
+  const exists = walletState === "present";
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -79,7 +80,12 @@ function Home() {
     } catch {
       /* noop */
     }
-    setExists(hasWallet());
+    try {
+      setWalletState(readWalletStartupState());
+    } catch {
+      // Blocked browser storage is not evidence that the device is empty.
+      setWalletState("unreadable");
+    }
     getBiometricStatus().then(setBio).catch(() => undefined);
     // Hide the native launch splash once we've mounted the unlock UI so users
     // never see a flash of unstyled content. No-op on web.
@@ -203,7 +209,28 @@ function Home() {
         </p>
       </header>
 
-      {exists ? (
+      {walletState === "checking" ? (
+        <Card className="border-border/60" role="status" aria-live="polite">
+          <CardHeader>
+            <CardTitle>Checking for your wallet…</CardTitle>
+            <CardDescription>One moment while we check this device.</CardDescription>
+          </CardHeader>
+        </Card>
+      ) : walletState === "unreadable" ? (
+        <Card className="border-border/60" role="alert">
+          <CardHeader>
+            <CardTitle>We couldn&apos;t check for your wallet</CardTitle>
+            <CardDescription>
+              Nothing has been changed. Reload to try again before importing or creating a wallet.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button type="button" className="w-full" onClick={() => window.location.reload()}>
+              Try again
+            </Button>
+          </CardContent>
+        </Card>
+      ) : exists ? (
         <Card className="border-border/60">
           <CardHeader>
             <CardTitle>Unlock your wallet</CardTitle>
@@ -251,7 +278,13 @@ function Home() {
               </div>
             </form>
             <div className="mt-4 text-center">
-              <StartOverButton onErased={() => { setExists(false); setError(null); setPassword(""); }} />
+              <StartOverButton
+                onErased={() => {
+                  setWalletState("empty");
+                  setError(null);
+                  setPassword("");
+                }}
+              />
             </div>
           </CardContent>
         </Card>
@@ -306,29 +339,33 @@ function Home() {
         </>
       )}
 
-      <IosInstallHint />
+      {(exists || walletState === "empty") && (
+        <>
+          <IosInstallHint />
 
-      <section className="mt-12 rounded-xl border border-border/60 bg-card/40 p-5 text-sm text-muted-foreground">
-        <h2 className="font-semibold text-foreground mb-2">Also available as a browser extension</h2>
-        <p className="mb-3">
-          The same wallet — same seed phrase, same engine — as a Chrome extension. Works in
-          Chrome, Edge, Brave, Arc, and Opera.
-        </p>
-        <Button type="button" variant="secondary" onClick={downloadExtensionZip}>
-          Download the browser extension
-        </Button>
-        <ol className="mt-3 list-decimal pl-5 space-y-1">
-          <li>Unzip the downloaded file.</li>
-          <li>Open <code>chrome://extensions</code> in your browser.</li>
-          <li>Enable <strong>Developer mode</strong> (toggle in the top-right).</li>
-          <li>Click <strong>Load unpacked</strong> and select the unzipped folder.</li>
-        </ol>
-        <p className="mt-3">
-          <Link to="/chrome" className="text-foreground underline underline-offset-4">
-            Full install guide, with troubleshooting →
-          </Link>
-        </p>
-      </section>
+          <section className="mt-12 rounded-xl border border-border/60 bg-card/40 p-5 text-sm text-muted-foreground">
+            <h2 className="font-semibold text-foreground mb-2">Also available as a browser extension</h2>
+            <p className="mb-3">
+              The same wallet — same seed phrase, same engine — as a Chrome extension. Works in
+              Chrome, Edge, Brave, Arc, and Opera.
+            </p>
+            <Button type="button" variant="secondary" onClick={downloadExtensionZip}>
+              Download the browser extension
+            </Button>
+            <ol className="mt-3 list-decimal pl-5 space-y-1">
+              <li>Unzip the downloaded file.</li>
+              <li>Open <code>chrome://extensions</code> in your browser.</li>
+              <li>Enable <strong>Developer mode</strong> (toggle in the top-right).</li>
+              <li>Click <strong>Load unpacked</strong> and select the unzipped folder.</li>
+            </ol>
+            <p className="mt-3">
+              <Link to="/chrome" className="text-foreground underline underline-offset-4">
+                Full install guide, with troubleshooting →
+              </Link>
+            </p>
+          </section>
+        </>
+      )}
 
     </main>
   );
