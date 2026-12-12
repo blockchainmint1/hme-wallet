@@ -5,6 +5,8 @@
 - [x] Create/import now wait for a proven empty device; unreadable/damaged storage offers retry instead. Four regression tests plus delayed-hydration browser checks cover saved, empty, damaged and blocked storage, and a real encrypted disposable wallet still unlocks. 946 tests pass.
 - [x] Auditor approved `c77adf8b` and asked for one follow-up: the startup check now treats the device as holding a wallet when ANY registered profile has an envelope, not just the active slot. Seven tests, 949 in the suite; browser checks re-run and pass.
 - [x] Independent auditor approval, then publication; APK/extension rebuilds follow the same shared source.
+- [x] Published to mobile.honest.money and verified in the served build: a stale wallet pointer with a wallet in another profile goes to the password screen, an empty device still offers setup.
+- [ ] Rebuild the Android APK and browser extension from this source; affected members reload and report.
 
 ## Browser BTC/LTC/DOGE balance refusals (Dec 12)
 - [x] Auditor revision: accept exact Sec-Fetch-Site: same-origin; retain no-referrer and existing native/extension Origin checks. No limiter removed (UTXO route has none; EVM limiter remains untouched).
