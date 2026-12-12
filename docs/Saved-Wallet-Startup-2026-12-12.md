@@ -1,8 +1,8 @@
 # Saved-wallet startup check — auditor handoff
 
-**Code commit:** `c77adf8b888d053f73889ee6ceeb788310151f6d`  
+**Code commit:** `7a7ab269634ee215f022c92404c2d34a04a52d85` (reviewed commit `c77adf8b888d053f73889ee6ceeb788310151f6d` plus the requested follow-up)  
 **Date:** 2026-12-12  
-**Publication:** Not published; awaiting independent review.
+**Publication:** Approved for publication; requested with this handoff.
 
 ## Member-facing problem
 
@@ -22,10 +22,14 @@ This was reproduced in Chromium with a saved wallet and delayed JavaScript: the 
 
 The change is in shared source used by the website, Android WebView, and browser extension. APK and extension binaries have not been rebuilt.
 
+## Follow-up requested in review (included)
+
+The startup check originally looked only at the active wallet's slot. If the active-wallet pointer ever named a removed wallet while another wallet still existed, the page would have offered setup. `readWalletStartupState()` now reports **present** when **any** registered profile holds an envelope: it checks the active slot first, then every other registered profile, and reports **unreadable** if a non-active profile's record exists but cannot be read. A genuinely empty device — an empty registry, or a registry whose profiles all have no envelope — still reports **empty**.
+
 ## Verification
 
-- `src/lib/txc/startup-state.test.ts`: four tests cover a genuinely empty device, an existing wallet, a malformed saved-wallet record, and blocked storage access.
-- Full suite: **102 files / 946 tests passed**.
+- `src/lib/txc/startup-state.test.ts`: seven tests cover a genuinely empty device, an existing wallet, a malformed saved-wallet record, blocked storage access, a stale active pointer with a wallet in another profile, a registry of empty profiles, and a damaged envelope in a non-active profile.
+- Full suite: **102 files / 949 tests passed**.
 - Type-check passed; latest preview build is OK.
 - Delayed-hydration Chromium checks:
   - saved wallet: checking screen, then password screen; setup never rendered;
@@ -36,6 +40,6 @@ The change is in shared source used by the website, Android WebView, and browser
 
 ## Remaining release steps
 
-1. Independent auditor review of commit `c77adf8b888d053f73889ee6ceeb788310151f6d`.
+1. ~~Independent auditor review of commit `c77adf8b888d053f73889ee6ceeb788310151f6d`.~~ Approved, with the follow-up above included in `7a7ab269634ee215f022c92404c2d34a04a52d85`.
 2. Publish the website after approval and ask affected members to reload.
 3. Rebuild the Android APK and browser extension from the approved source; physical-device and installed-extension checks remain separate.
