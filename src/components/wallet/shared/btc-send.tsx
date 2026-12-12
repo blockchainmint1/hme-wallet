@@ -179,7 +179,7 @@ export function SendBtcPage({ search = {}, backTo = "/wallet" }: { search?: { to
       <Link to={backTo} className="text-sm text-muted-foreground hover:text-foreground">← Back</Link>
       <h1 className="mt-3 text-2xl font-bold">Send BTC</h1>
       <p className="text-sm text-muted-foreground">
-        Available: {account.isLoading ? "…" : formatBtc(totalAvailable)}
+        Available: {account.isLoading ? "…" : !account.data ? "Unavailable — couldn’t check funds" : formatBtc(totalAvailable)}
       </p>
 
       {stage.kind === "form" && (

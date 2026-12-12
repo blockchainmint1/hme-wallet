@@ -399,7 +399,7 @@ function UtxoSwapInner({ coin, backTo }: { coin: UtxoSwapCoin; backTo: "/wallet"
       </Link>
       <h1 className="mt-3 text-2xl font-bold">Swap {cfg.ticker}</h1>
       <p className="text-sm text-muted-foreground">
-        Available: {accountLoading ? "…" : cfg.format(totalAvailable)}
+        Available: {accountLoading ? "…" : (isVault ? !vaultScans.data : !account.data) ? "Unavailable — couldn’t check funds" : cfg.format(totalAvailable)}
       </p>
       {(isVault ? vaultScans.error : account.error) && <p className="mt-2 text-sm text-destructive">Could not load {cfg.ticker} funds. Try again before swapping.</p>}
       {isVault && !evmAddress && <p className="mt-2 text-sm text-destructive">Pair this Vault's Ethereum address before swapping.</p>}

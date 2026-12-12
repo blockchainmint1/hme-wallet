@@ -1180,10 +1180,10 @@ function WalletHome() {
           open
           onClose={() => setTileOpen(null)}
           kind="btc"
-          balanceText={`${formatBtc(btcAccount.data?.balanceSats ?? 0)}`}
+          balanceText={btcAccount.data ? formatBtc(btcAccount.data.balanceSats) : "Unavailable"}
           fiatText={
-            btcPrice.data?.usd != null
-              ? formatFiat(satsToBtc(btcAccount.data?.balanceSats ?? 0) * btcPrice.data.usd)
+            btcAccount.data && btcPrice.data?.usd != null
+              ? formatFiat(satsToBtc(btcAccount.data.balanceSats) * btcPrice.data.usd)
               : null
           }
           receiveAddress={btcAccount.data?.nextReceiveAddress ?? null}
@@ -1195,10 +1195,10 @@ function WalletHome() {
           open
           onClose={() => setTileOpen(null)}
           kind="ltc"
-          balanceText={`${formatLtc(ltcAccount.data?.balanceSats ?? 0)}`}
+          balanceText={ltcAccount.data ? formatLtc(ltcAccount.data.balanceSats) : "Unavailable"}
           fiatText={
-            ltcPrice.data?.usd != null
-              ? formatFiat(satsToLtc(ltcAccount.data?.balanceSats ?? 0) * ltcPrice.data.usd)
+            ltcAccount.data && ltcPrice.data?.usd != null
+              ? formatFiat(satsToLtc(ltcAccount.data.balanceSats) * ltcPrice.data.usd)
               : null
           }
           receiveAddress={ltcAccount.data?.nextReceiveAddress ?? null}
@@ -1210,10 +1210,10 @@ function WalletHome() {
           open
           onClose={() => setTileOpen(null)}
           kind="doge"
-          balanceText={`${formatDoge(dogeAccount.data?.balanceSats ?? 0)}`}
+          balanceText={dogeAccount.data ? formatDoge(dogeAccount.data.balanceSats) : "Unavailable"}
           fiatText={
-            dogePrice.data?.usd != null
-              ? formatFiat(satsToDoge(dogeAccount.data?.balanceSats ?? 0) * dogePrice.data.usd)
+            dogeAccount.data && dogePrice.data?.usd != null
+              ? formatFiat(satsToDoge(dogeAccount.data.balanceSats) * dogePrice.data.usd)
               : null
           }
           receiveAddress={dogeAccount.data?.nextReceiveAddress ?? null}
@@ -2459,8 +2459,8 @@ function WatchOnlyTile({
       stats.mempool_stats.spent_txo_sum
     : 0;
   const meta = WATCH_CHAIN_META[wallet.chain];
-  const balUsd = priceUsd != null ? meta.toCoin(balSats) * priceUsd : null;
-  const balText = loading && !stats ? "..." : meta.formatCompact(balSats);
+  const balUsd = stats && priceUsd != null ? meta.toCoin(balSats) * priceUsd : null;
+  const balText = loading && !stats ? "..." : !stats ? "Unavailable" : meta.formatCompact(balSats);
   const fiatText = balUsd != null ? formatFiat(balUsd) : "Price unavailable";
   return (
     <button
@@ -2747,10 +2747,10 @@ function WifTile({
     : 0;
   const isIsk = entry.chain === "isk";
   const balCoins = isIsk ? satsToIsk(balSats) : satsToTxc(balSats);
-  const balUsd = priceUsd != null ? balCoins * priceUsd : null;
+  const balUsd = stats && priceUsd != null ? balCoins * priceUsd : null;
   const balText = loading && !stats
     ? "..."
-    : isIsk
+    : !stats ? "Unavailable" : isIsk
       ? formatIskCompact(balSats)
       : formatTxcCompact(balSats);
   const fiatText = balUsd != null ? formatFiat(balUsd) : "Price unavailable";

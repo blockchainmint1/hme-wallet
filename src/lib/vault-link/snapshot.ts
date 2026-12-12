@@ -20,6 +20,9 @@ export function vaultHasChain(pairing: VaultPairing, chain: VaultUtxoChain): boo
 }
 
 export function snapshotFromScans(pairing: VaultPairing, chain: VaultUtxoChain, scans: VaultChainScan[]): AccountSnapshot {
+  if (["btc", "ltc", "doge"].includes(chain) && (scans.length !== pairedPurposes(pairing, chain).length || !scans.length || scans.some((s) => !s.complete))) {
+    throw new Error(`Couldn’t check ${chain.toUpperCase()} funds: incomplete explorer scan. Try again.`);
+  }
   // Receive on legacy (44) when paired — same address type the seed wallet uses.
   const primary = scans.find((s) => s.purpose === 44) ?? scans[0];
   const toDerived = (a: { index: number; change: 0 | 1; path: string; address: string; pubkey: Uint8Array }): DerivedAddress => ({

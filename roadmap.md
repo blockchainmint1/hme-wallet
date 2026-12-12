@@ -3,7 +3,8 @@
 ## Browser BTC/LTC/DOGE balance refusals (Dec 12)
 - [x] Auditor revision: accept exact Sec-Fetch-Site: same-origin; retain no-referrer and existing native/extension Origin checks. No limiter removed (UTXO route has none; EVM limiter remains untouched).
 - [x] Reject incomplete coin scans; missing phone balances show Unavailable, and account/history failures show a retry message.
-- [x] 933 tests pass; browser no-referrer BTC/LTC/DOGE reads return 200, foreign callers remain 403, incomplete balances show Unavailable, and Refresh recovers. Auditor handoff committed.
+- [x] Cross-screen follow-up: wallet details, watch-only/key views, Send/Swap labels and independent Vault snapshot completeness; 942 tests pass, browser Send BTC and no-referrer lookup checks pass; auditor handoff updated.
+- [x] Initial accepted fix: 933 tests pass; browser no-referrer BTC/LTC/DOGE reads return 200, foreign callers remain 403, incomplete balances show Unavailable, and Refresh recovers. Auditor handoff committed.
 - [ ] Independent auditor approval, then publication; APK/extension rebuilds and affected member check follow.
 
 ## Android release 0.1.202612100158 (Dec 10)
