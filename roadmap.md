@@ -1,5 +1,11 @@
 # Roadmap
 
+## Browser BTC/LTC/DOGE balance refusals (Dec 12)
+- [x] Auditor revision: accept exact Sec-Fetch-Site: same-origin; retain no-referrer and existing native/extension Origin checks. No limiter removed (UTXO route has none; EVM limiter remains untouched).
+- [x] Reject incomplete coin scans; missing phone balances show Unavailable, and account/history failures show a retry message.
+- [x] 933 tests pass; browser no-referrer BTC/LTC/DOGE reads return 200, foreign callers remain 403, incomplete balances show Unavailable, and Refresh recovers. Auditor handoff committed.
+- [ ] Independent auditor approval, then publication; APK/extension rebuilds and affected member check follow.
+
 ## Android release 0.1.202612100158 (Dec 10)
 - [x] Download and unpack GitHub run 48451882507 / artifact 16357561680; archive and APK checksums match. Source af90d55ce913269e1cb7b53fc04136ff826d9d8c; valid unchanged signing identity, unchanged package/permissions, increasing version code, not debuggable.
 - [x] Verify the full-device erase, five-tap warning, add-not-replace private-key import and 10-minute TSD order margin inside the APK. Pin and register as the required Android update; live feed and download verified byte-identical at 02:04 UTC.
