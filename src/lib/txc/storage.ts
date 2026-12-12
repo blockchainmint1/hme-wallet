@@ -485,9 +485,20 @@ export type WalletStartupState = "empty" | "present" | "unreadable";
  */
 export function readWalletStartupState(): WalletStartupState {
   if (typeof window === "undefined") return "unreadable";
-  const raw = localStorage.getItem(walletKey());
-  if (!raw) return "empty";
-  return loadEnvelope() === null ? "unreadable" : "present";
+  const active = activeProfileId();
+  const raw = localStorage.getItem(walletKey(active));
+  if (raw) return loadEnvelope(active) === null ? "unreadable" : "present";
+  // The active slot is empty. Another registered wallet may still hold this
+  // device's only envelope (e.g. the active pointer names a profile whose
+  // wallet was removed), so setup must not be offered on its account.
+  let damaged = false;
+  for (const id of listProfileIds()) {
+    if (id === active) continue;
+    if (!localStorage.getItem(walletKey(id))) continue;
+    if (loadEnvelope(id) === null) damaged = true;
+    else return "present";
+  }
+  return damaged ? "unreadable" : "empty";
 }
 
 /* -------------------------------------------------------------------------

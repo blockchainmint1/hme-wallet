@@ -53,4 +53,40 @@ describe("home-page saved-wallet check", () => {
     });
     expect(() => readWalletStartupState()).toThrow("storage blocked");
   });
+
+  it("finds a wallet in another profile when the active pointer is stale", () => {
+    localStorage.setItem(
+      "hme.profiles.v1",
+      JSON.stringify([
+        { id: "default", createdAt: 0 },
+        { id: "pr_gone", createdAt: 1 },
+      ]),
+    );
+    localStorage.setItem("hme.profile.active.v1", "pr_gone");
+    localStorage.setItem("txc.wallet.v1", JSON.stringify({ v: 1, ciphertext: "encrypted" }));
+    expect(readWalletStartupState()).toBe("present");
+  });
+
+  it("reports a registry of empty profiles as a clean device", () => {
+    localStorage.setItem(
+      "hme.profiles.v1",
+      JSON.stringify([
+        { id: "default", createdAt: 0 },
+        { id: "pr_gone", createdAt: 1 },
+      ]),
+    );
+    expect(readWalletStartupState()).toBe("empty");
+  });
+
+  it("treats a damaged envelope in another profile as unreadable, not empty", () => {
+    localStorage.setItem(
+      "hme.profiles.v1",
+      JSON.stringify([
+        { id: "default", createdAt: 0 },
+        { id: "pr_bad", createdAt: 1 },
+      ]),
+    );
+    localStorage.setItem("p:pr_bad:txc.wallet.v1", "{not-json");
+    expect(readWalletStartupState()).toBe("unreadable");
+  });
 });
