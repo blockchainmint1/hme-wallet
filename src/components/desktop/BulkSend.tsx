@@ -56,6 +56,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   RecipientListSafetyNotice,
   useRecipientListSafety,
@@ -498,22 +499,40 @@ function RegularBulkSend() {
       </p>
       <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(260px,2fr)]">
         <section className="space-y-4">
-          <label className="block text-sm font-medium">
-            Coin
-            <select
-              className="mt-2 block h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+          <div className="space-y-2">
+            <label htmlFor="bulk-send-coin" className="block text-sm font-medium">Coin</label>
+            <Select
               value={asset}
-              onChange={(e) => setAsset(e.target.value)}
+              onValueChange={setAsset}
               disabled={busy || steps.length > 0}
             >
-              <option value="txc">TXC</option>
-              {tokens.map((t) => (
-                <option key={t.id} value={String(t.id)}>
-                  {t.symbol} (Omni #{t.id})
-                </option>
-              ))}
-            </select>
-          </label>
+              <SelectTrigger id="bulk-send-coin" className="h-10 bg-background" aria-describedby="bulk-send-coin-help">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="txc">TXC</SelectItem>
+                {tokens.map((t) => (
+                  <SelectItem key={t.id} value={String(t.id)}>
+                    {t.symbol} (Omni #{t.id})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p id="bulk-send-coin-help" className="text-xs text-muted-foreground">
+              {busy
+                ? "The coin stays locked while payments are being sent."
+                : steps.length > 0
+                  ? bulkRunSettled({ asset, steps, savedAt: 0 })
+                    ? "Clear the previous results below to choose TXC or another token."
+                    : "The coin stays locked until the previous payments are resolved. Check their status in Review."
+                  : "Choose TXC or an enabled TEXITcoin token, such as TSD."}
+            </p>
+            {steps.length > 0 && bulkRunSettled({ asset, steps, savedAt: 0 }) && !busy && (
+              <Button variant="outline" size="sm" onClick={() => { setSteps([]); setError(""); }}>
+                Clear results
+              </Button>
+            )}
+          </div>
           <Textarea
             rows={12}
             className="font-mono text-xs"
@@ -594,19 +613,6 @@ function RegularBulkSend() {
             <p role="alert" className="mt-3 break-words text-xs text-destructive">
               {error}
             </p>
-          )}
-          {steps.length > 0 && bulkRunSettled({ asset, steps, savedAt: 0 }) && !busy && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="mt-4"
-              onClick={() => {
-                setSteps([]);
-                setError("");
-              }}
-            >
-              Clear results
-            </Button>
           )}
           {recovery.hasUncertain && (
             <CheckAgainButton checking={recovery.checking} onCheck={recovery.checkAgain} />
