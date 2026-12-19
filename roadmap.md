@@ -1,5 +1,10 @@
 # Roadmap
 
+## Vault TSD gather groups (Dec 19)
+- [x] Wallet half built on the pre-split route, switched off behind the "tsd-gather-batch" pairing capability (10 new tests, 959 suite).
+- [ ] HME Vault: advertise "tsd-gather-batch" in the pairing code, set measured fee limits, measured 20-payment scan. Waits on Vault.
+- [ ] Auditor review of Vault commit and this wallet commit, then joint two-holder test, then the 46-address run. Waits on Bobby/auditor.
+
 ## Saved-wallet startup check (Dec 12)
 - [x] Reproduced the first-load fresh-setup flash with a saved wallet: the home page initially assumed no wallet, then corrected itself after hydration.
 - [x] Create/import now wait for a proven empty device; unreadable/damaged storage offers retry instead. Four regression tests plus delayed-hydration browser checks cover saved, empty, damaged and blocked storage, and a real encrypted disposable wallet still unlocks. 946 tests pass.

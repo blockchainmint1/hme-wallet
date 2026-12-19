@@ -47,6 +47,8 @@ import {
   type GatherQueue,
 } from "@/lib/vault-link/tsd-gather-queue";
 import { txcFeeRate } from "@/lib/txc/fees";
+import { vaultCan } from "@/lib/vault-link/pairing";
+import { VaultTsdGatherGroups } from "@/components/desktop/VaultTsdGatherGroups";
 
 const SATS = 100_000_000;
 const fmt = (sats: number) => (sats / SATS).toLocaleString(undefined, { maximumFractionDigits: 8 });
@@ -126,10 +128,22 @@ export function VaultTsdGather({
   const sentIndexes = useRef(new Set<number>());
   const [uncertainTxid, setUncertainTxid] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<{ index: number; txid: string }[]>([]);
+  // Group signing is offered only when the paired Vault says it can sign gather groups.
+  const canGroup = vaultCan(pairing, "tsd-gather-batch");
+  const [groupActive, setGroupActive] = useState(false);
+  const onGroupSent = useCallback(
+    (index: number, txid: string) => {
+      sentIndexes.current.add(index);
+      setReceipts((prev) => [...prev, { index, txid }]);
+      setRows((prev) => prev?.filter((r) => r.index !== index) ?? null);
+      onBroadcast?.();
+    },
+    [onBroadcast],
+  );
 
   useEffect(() => {
-    onBusyChange?.(busy || !!queue?.active || !!uncertainTxid);
-  }, [busy, queue?.active, uncertainTxid, onBusyChange]);
+    onBusyChange?.(busy || !!queue?.active || !!uncertainTxid || groupActive);
+  }, [busy, queue?.active, uncertainTxid, groupActive, onBusyChange]);
 
   function updateQueue(next: GatherQueue) {
     queueRef.current = next;
@@ -551,7 +565,12 @@ export function VaultTsdGather({
             signature per address. Address #0 pays the fee.
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void scan()} disabled={loading || busy}>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void scan()}
+          disabled={loading || busy || groupActive}
+        >
           <RefreshCw className={loading ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
         </Button>
       </div>
@@ -576,7 +595,18 @@ export function VaultTsdGather({
             : "No TSD found on other addresses. Everything is already on #0."}
         </p>
       )}
-      {rows && rows.length > 0 && (
+      {canGroup && rows && (rows.length > 0 || groupActive) && (
+        <VaultTsdGatherGroups
+          pairing={pairing}
+          rows={holders.ready}
+          reserved={spentInputs}
+          assertSession={assertSession}
+          disabled={loading || busy || !!queue?.active || !!uncertainTxid}
+          onActiveChange={setGroupActive}
+          onSent={onGroupSent}
+        />
+      )}
+      {rows && rows.length > 0 && !groupActive && (
         <>
           <Button
             type="button"

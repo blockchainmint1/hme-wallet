@@ -38,13 +38,13 @@ export function vaultTsdReceiveHolder(pairing: VaultPairing, index: number): Vau
   return deriveVaultAddress(pairing, "txc", 44, 0, index);
 }
 
-function holderScript(a: VaultAddress) {
+export function holderScript(a: VaultAddress) {
   const s = payments.p2pkh({ pubkey: a.pubkey, network: TXC_NETWORK }).output;
   if (!s) throw new Error("Could not derive the TXC address script.");
   return s;
 }
 
-function addHolderInputs(psbt: Psbt, pairing: VaultPairing, holder: VaultAddress, inputs: VaultUtxo[], prevTxHex: Record<string, string>, label: string): number {
+export function addHolderInputs(psbt: Psbt, pairing: VaultPairing, holder: VaultAddress, inputs: VaultUtxo[], prevTxHex: Record<string, string>, label: string): number {
   const hs = holderScript(holder);
   const derivation = [{ masterFingerprint: bytes(pairing.fp), path: holder.path, pubkey: holder.pubkey }];
   const seen = new Set<string>();
@@ -69,7 +69,7 @@ function addHolderInputs(psbt: Psbt, pairing: VaultPairing, holder: VaultAddress
 
 export interface TsdGatherIntent { kind: "gather"; from: string; fromIndex: number; to: string; amount: string; txcSats: number; feeSats: number; holderInputs: number; feeInputs: number; feeInputSats: number }
 
-const gatherFee = (inputs: number, feeRate: number) => (10 + inputs * IN_VB + 34 + 31) * feeRate;
+export const gatherFee = (inputs: number, feeRate: number) => (10 + inputs * IN_VB + 34 + 31) * feeRate;
 
 /** Largest-first #0 fee coins, only as many as the holder's own TXC cannot cover. Select before downloading previous txs. */
 export function selectTsdGatherFeeInputs(pairing: VaultPairing, holderInputs: VaultUtxo[], addr0Inputs: VaultUtxo[], feeRate: number): VaultUtxo[] {
