@@ -204,7 +204,7 @@ function Home() {
         <h1 className="text-4xl sm:text-5xl font-bold tracking-tight">honest.money</h1>
         <p className="mt-3 text-muted-foreground max-w-xl mx-auto">
           A self-custodial wallet for TEXITcoin (TXC), Iskander Coin (ISK), Zero
-          Chill Units (ZCU), and EVM Stablecoins. Your seed phrase stays on your
+          Chill Units (ZCU), EVM's, and so much more. Your seed phrase stays on your
           device, encrypted with your password.
         </p>
       </header>
