@@ -1,7 +1,7 @@
 /**
  * Desktop Cold Storage: gather TSD in groups (`hm-tsd-gather-batch`).
  * One Vault approval signs several ordinary gather payments. Shown only when the
- * paired Vault advertises the "tsd-gather-batch" capability. Prepares unsigned
+ * paired Vault advertises the "tsd-gather" capability. Prepares unsigned
  * requests only; every signed payment is checked against its own request before
  * any is sent, and sending stops at the first one that does not go through.
  */

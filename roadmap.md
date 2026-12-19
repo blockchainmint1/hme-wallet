@@ -3,9 +3,11 @@
 ## Vault TSD gather groups (Dec 19)
 - [x] Wallet half built on the pre-split route, switched off behind the "tsd-gather-batch" pairing capability (10 new tests, 959 suite).
 - [x] Auditor reviewed Vault e7b0b949 directly from its public repository and reported the signer sound and both formats matching; wallet aabd20b6 previously reviewed.
-- [ ] HME Vault: set 0.02 TXC/payment and 0.4 TXC/group fee limits, update the pinning test/release note and ship 1.0.7. Waits on Vault; e7b0b949 still has null limits.
+- [x] Verified Vault 09e8cd82 enforces 0.02 TXC/payment and 0.4 TXC/group, with pinned boundary tests. Its 1.0.7 APK is built; public distribution still waits on installed Pixel checks.
 - [ ] Measure a realistic grouped scan and frame count; phone-check the ordinary #0-to-#0 fee-split review with many own outputs. Waits on Vault/device checks.
-- [ ] Wallet adopts Vault's advertised "tsd-gather" capability after those prerequisites; Vault renames nothing. Held to avoid enabling newly paired Vaults prematurely.
+- [x] Bobby authorized activation: Wallet recognizes Vault's "tsd-gather" capability in shared pairing and grouped UI; request/reply formats and all payment checks unchanged. Re-scan the same updated Vault pairing directly in Consolidate TSD to add the capability without replacing a wallet.
+- [x] Answered Bobby's testing blocker: enabled in preview, with an existing-pairing update on Consolidate TSD. Browser verified same-Vault capability update and different-Vault refusal without submitting a payment; 960 tests pass.
+- [ ] Publish Wallet activation and rebuild APK/extension only after independent activation review and the joint two-holder test. No publication or packaged release this turn.
 - [ ] Fresh confirmed funding/fee-coin check, joint two-holder test, then the 46-address run. Waits on Bobby and the preceding release/device checks.
 
 ## Saved-wallet startup check (Dec 12)

@@ -12,12 +12,13 @@ import { Layers, Loader2, RefreshCw, Square } from "lucide-react";
 import { useServerFn } from "@tanstack/react-start";
 import { Psbt } from "bitcoinjs-lib";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { QrScanButton } from "@/components/wallet/QrScanButton";
 import { VaultAnimatedQr } from "@/components/wallet/VaultAnimatedQr";
 import { TxidCard } from "@/components/wallet/TxidCard";
 import { PartCollector } from "@/lib/vault-link/qr-parts";
 import { chainIo } from "@/lib/vault-link/scan";
-import { loadPairing, type VaultPairing } from "@/lib/vault-link/pairing";
+import { loadPairing, mergeRefreshedPairing, parsePairing, savePairing, type VaultPairing } from "@/lib/vault-link/pairing";
 import { getActiveProfileId } from "@/lib/txc/storage";
 import { loadSession } from "@/lib/txc/session-cache";
 import {
@@ -63,15 +64,57 @@ type Signing =
   | { payload: string; intent: TsdGatherIntent }
   | { txid: string; intent: TsdGatherIntent };
 
-export function VaultTsdGather({
-  pairing,
-  onBusyChange,
-  onBroadcast,
-}: {
+type GatherProps = {
   pairing: VaultPairing;
   onBusyChange?: (busy: boolean) => void;
   onBroadcast?: () => void;
-}) {
+};
+
+export function VaultTsdGather(props: GatherProps) {
+  const [pairing, setPairing] = useState(props.pairing);
+  const [profileId] = useState(getActiveProfileId);
+  const [busy, setBusy] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [raw, setRaw] = useState("");
+  const collector = useRef(new PartCollector());
+  const [progress, setProgress] = useState<{ have: number; total: number; received?: number[] } | null>(null);
+  const onBusyChange = useCallback((value: boolean) => {
+    setBusy(value);
+    props.onBusyChange?.(value);
+  }, [props.onBusyChange]);
+  function updatePairing(text: string) {
+    try {
+      if (busy || getActiveProfileId() !== profileId || JSON.stringify(loadPairing(profileId)) !== JSON.stringify(pairing))
+        throw new Error("Wallet changed or a payment is active. Reopen this page from the intended Vault.");
+      const merged = mergeRefreshedPairing(pairing, parsePairing(text));
+      if (!vaultCan(merged, "tsd-gather")) throw new Error("This Vault does not advertise grouped TSD signing. Use HME Vault 1.0.7 or newer and show its full pairing QR.");
+      savePairing(profileId, merged);
+      setPairing(merged);
+      setPairError(null);
+    } catch (e) { setPairError((e as Error).message); }
+  }
+  function scanPairing(text: string) {
+    try {
+      if (!text.startsWith("HMQR")) { updatePairing(text); return; }
+      const done = collector.current.add(text);
+      setProgress({ ...collector.current.progress, received: collector.current.receivedParts });
+      if (done) { collector.current = new PartCollector(); setProgress(null); updatePairing(done); }
+    } catch (e) { collector.current = new PartCollector(); setProgress(null); setPairError((e as Error).message); }
+  }
+  return <>
+    {!vaultCan(pairing, "tsd-gather") && <div className="mt-5 space-y-3 rounded-lg border border-border p-4">
+      <h3 className="font-semibold">Enable grouped Vault scans</h3>
+      <p className="text-sm text-muted-foreground">Show the full pairing QR from the same Vault running HME Vault 1.0.7 or newer, then scan it here. This adds public capabilities only; it never replaces your wallet. After testing, reopen Send to many before starting another payment.</p>
+      {!busy && <QrScanButton continuous onScan={scanPairing} progress={progress} complete={false} onScanStart={() => { collector.current = new PartCollector(); setProgress(null); setPairError(null); }} />}
+      <Textarea aria-label="Updated Vault pairing code" placeholder="Or paste the full Vault pairing code" value={raw} disabled={busy} onChange={e => setRaw(e.target.value)} />
+      <Button variant="outline" disabled={busy || !raw.trim()} onClick={() => updatePairing(raw)}>Update this Vault pairing</Button>
+      {pairError && <p role="alert" className="text-sm text-destructive">{pairError}</p>}
+    </div>}
+    <VaultTsdGatherSession key={JSON.stringify(pairing)} {...props} pairing={pairing} onBusyChange={onBusyChange} />
+  </>;
+}
+
+function VaultTsdGatherSession({ pairing, onBusyChange, onBroadcast }: GatherProps) {
   const fetchBalance = useServerFn(getTxcTokenBalance);
   const fetchProperties = useServerFn(getTxcTokenProperties);
   const [profileId] = useState(getActiveProfileId);
@@ -129,7 +172,7 @@ export function VaultTsdGather({
   const [uncertainTxid, setUncertainTxid] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<{ index: number; txid: string }[]>([]);
   // Group signing is offered only when the paired Vault says it can sign gather groups.
-  const canGroup = vaultCan(pairing, "tsd-gather-batch");
+  const canGroup = vaultCan(pairing, "tsd-gather");
   const [groupActive, setGroupActive] = useState(false);
   const onGroupSent = useCallback(
     (index: number, txid: string) => {
@@ -561,8 +604,8 @@ export function VaultTsdGather({
           <p className="mt-1 text-sm text-muted-foreground">
             TSD can only be sent from your TXC address #0. This finds TSD on your other receive
             addresses (#1 onward, until {TSD_GATHER_GAP} unused in a row
-            {checked ? `; checked up to #${checked}` : ""}) and moves it there with one Vault
-            signature per address. Address #0 pays the fee.
+            {checked ? `; checked up to #${checked}` : ""}) and moves it there. Use grouped approval when your Vault supports it, or sign each
+            address separately. Address #0 supplies fee coins when needed.
           </p>
         </div>
         <Button

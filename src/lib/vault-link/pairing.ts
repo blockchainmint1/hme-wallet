@@ -43,7 +43,7 @@ export interface VaultPairing {
   pairedAt: number;
 }
 
-const KNOWN_CAPS = ["sweep-batch", "native-disperse", "tsd-gather-batch"] as const;
+const KNOWN_CAPS = ["sweep-batch", "native-disperse", "tsd-gather"] as const;
 export type VaultCap = (typeof KNOWN_CAPS)[number];
 export function vaultCan(pairing: VaultPairing | null, cap: VaultCap): boolean {
   return !!pairing?.caps?.includes(cap);

@@ -9,7 +9,7 @@
  * advance by an ordinary #0 -> #0 split payment (one extra signing round).
  *
  * Nothing here signs or broadcasts. Off unless the pairing carries the
- * "tsd-gather-batch" capability.
+ * "tsd-gather" capability.
  */
 import { Psbt } from "bitcoinjs-lib";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -20,7 +20,7 @@ import { vaultBytesToBase64 } from "./psbt-build";
 import { TSD_REFERENCE_SATS, vaultTsdHolder } from "./tsd-send";
 import { addHolderInputs, gatherFee, holderScript, verifyTsdGatherSigned } from "./tsd-gather";
 
-export const GATHER_BATCH_CAP = "tsd-gather-batch";
+export const GATHER_BATCH_CAP = "tsd-gather";
 export const GATHER_BATCH_FORMAT = "hm-tsd-gather-batch";
 export const GATHER_REPLY_FORMAT = "hm-tsd-signed-batch";
 /** Vault's own limits (src/lib/signer/tsd-gather.ts at 20db46a2). Never exceed them. */

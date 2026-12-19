@@ -3,7 +3,7 @@ import { Psbt, payments, Transaction } from "bitcoinjs-lib";
 import { rootFromSeed } from "@/lib/txc/wallet";
 import { TXC_NETWORK } from "@/lib/txc/network";
 import { deriveVaultAddress } from "./derive";
-import { parsePairing, vaultCan, type VaultPairing } from "./pairing";
+import { mergeRefreshedPairing, parsePairing, vaultCan, type VaultPairing } from "./pairing";
 import type { VaultUtxo } from "./scan";
 import { buildTsdGatherPsbt } from "./tsd-gather";
 import {
@@ -86,19 +86,31 @@ const reply = (
 };
 
 describe("Vault TSD gather groups: capability switch", () => {
+  it("adds Vault's advertised capability on re-pairing without replacing wallet keys", () => {
+    const base = { hmvault: 1, fp: pairing.fp, txc: { "44": xpub } };
+    const current = parsePairing(JSON.stringify(base));
+    const fresh = parsePairing(JSON.stringify({ ...base, caps: ["tsd-gather"] }));
+    const merged = mergeRefreshedPairing(current, fresh);
+    expect(vaultCan(merged, "tsd-gather")).toBe(true);
+    expect(merged.chains).toEqual(current.chains);
+    expect(merged.fp).toBe(current.fp);
+    expect(merged.pairedAt).toBe(current.pairedAt);
+    expect(parsePairing(JSON.stringify({ ...base, caps: ["tsd-gather-batch"] })).caps).toBeUndefined();
+    expect(() => mergeRefreshedPairing(current, { ...fresh, fp: "ffffffff" })).toThrow("different Vault");
+  });
   it("stays off unless the Vault pairing advertises it", () => {
     const base = { hmvault: 1, fp: pairing.fp, txc: { "44": xpub } };
-    expect(vaultCan(parsePairing(JSON.stringify(base)), "tsd-gather-batch")).toBe(false);
+    expect(vaultCan(parsePairing(JSON.stringify(base)), "tsd-gather")).toBe(false);
     expect(
       vaultCan(
         parsePairing(JSON.stringify({ ...base, caps: ["sweep-batch"] })),
-        "tsd-gather-batch",
+        "tsd-gather",
       ),
     ).toBe(false);
     expect(
       vaultCan(
-        parsePairing(JSON.stringify({ ...base, caps: ["tsd-gather-batch"] })),
-        "tsd-gather-batch",
+        parsePairing(JSON.stringify({ ...base, caps: ["tsd-gather"] })),
+        "tsd-gather",
       ),
     ).toBe(true);
   });
