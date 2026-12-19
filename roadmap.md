@@ -2,8 +2,11 @@
 
 ## Vault TSD gather groups (Dec 19)
 - [x] Wallet half built on the pre-split route, switched off behind the "tsd-gather-batch" pairing capability (10 new tests, 959 suite).
-- [ ] HME Vault: advertise "tsd-gather-batch" in the pairing code, set measured fee limits, measured 20-payment scan. Waits on Vault.
-- [ ] Auditor review of Vault commit and this wallet commit, then joint two-holder test, then the 46-address run. Waits on Bobby/auditor.
+- [x] Auditor reviewed Vault e7b0b949 directly from its public repository and reported the signer sound and both formats matching; wallet aabd20b6 previously reviewed.
+- [ ] HME Vault: set 0.02 TXC/payment and 0.4 TXC/group fee limits, update the pinning test/release note and ship 1.0.7. Waits on Vault; e7b0b949 still has null limits.
+- [ ] Measure a realistic grouped scan and frame count; phone-check the ordinary #0-to-#0 fee-split review with many own outputs. Waits on Vault/device checks.
+- [ ] Wallet adopts Vault's advertised "tsd-gather" capability after those prerequisites; Vault renames nothing. Held to avoid enabling newly paired Vaults prematurely.
+- [ ] Fresh confirmed funding/fee-coin check, joint two-holder test, then the 46-address run. Waits on Bobby and the preceding release/device checks.
 
 ## Saved-wallet startup check (Dec 12)
 - [x] Reproduced the first-load fresh-setup flash with a saved wallet: the home page initially assumed no wallet, then corrected itself after hydration.
