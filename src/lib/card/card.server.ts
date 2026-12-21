@@ -330,21 +330,34 @@ export async function resolveTsdInvoice(
 
 /* ------------------------------- Telegram ------------------------------- */
 
+/** The bot's own token (from BotFather). When set, Telegram is called directly, with no gateway in between. */
+function telegramBotToken(): string | undefined {
+  return process.env["TELEGRAM_BOT_TOKEN"] || undefined;
+}
+
 export async function tg(method: string, body: unknown): Promise<unknown> {
+  const botToken = telegramBotToken();
   const lk = process.env["LOVABLE_API_KEY"];
   const tk = process.env["TELEGRAM_API_KEY"];
-  if (!lk || !tk) throw new Error("Telegram not configured");
-  const r = await fetch(`https://connector-gateway.lovable.dev/telegram/${method}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${lk}`,
-      "X-Connection-Api-Key": tk,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  });
+  if (!botToken && (!lk || !tk)) throw new Error("Telegram not configured");
+  const r = botToken
+    ? await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    : await fetch(`https://connector-gateway.lovable.dev/telegram/${method}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${lk}`,
+          "X-Connection-Api-Key": tk!,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
   const t = await r.text();
   if (!r.ok) {
+    // Never log the request URL here: in direct mode it contains the bot token.
     console.error(`telegram ${method} [${r.status}]: ${t}`);
     throw new Error(`Telegram ${method} failed [${r.status}]`);
   }
@@ -353,7 +366,7 @@ export async function tg(method: string, body: unknown): Promise<unknown> {
 
 export function telegramWebhookSecret(): string {
   return createHash("sha256")
-    .update(`telegram-webhook:${process.env["TELEGRAM_API_KEY"] ?? ""}`)
+    .update(`telegram-webhook:${telegramBotToken() ?? process.env["TELEGRAM_API_KEY"] ?? ""}`)
     .digest("base64url");
 }
 
