@@ -16,7 +16,7 @@ import {
   type DerivationKind,
 } from "@/lib/txc/network";
 import { broadcastTx, explorerTxUrl, getFeeEstimates, getTxHex } from "@/lib/txc/mempool";
-import { txcFeeRate, TXC_P2PKH_INPUT_VB } from "@/lib/txc/fees";
+import { txcFeeRate, TXC_INPUT_VB, txcVsizeFor } from "@/lib/txc/fees";
 import { reserveOutpoints } from "@/lib/txc/spent-outpoints";
 import { formatTxc } from "@/lib/txc/units";
 import { rootFingerprintHex } from "@/lib/txc/fingerprint";
@@ -66,7 +66,7 @@ import { UsdcBulkSend } from "@/components/desktop/UsdcBulkSend";
 import { EthBulkSend } from "@/components/desktop/EthBulkSend";
 
 type Step = BulkSavedStep;
-const VB: Record<string, number> = { bip84: 68, bip49: 91, bip44: TXC_P2PKH_INPUT_VB };
+const VB: Record<string, number> = TXC_INPUT_VB;
 
 function kindFromPath(path: string): DerivationKind | null {
   for (const [kind, prefix] of Object.entries(DERIVATION_PATHS))
@@ -339,10 +339,10 @@ function RegularBulkSend() {
           picked.push(u);
           acc += u.value;
           fee = Math.ceil(
-            (10 +
-              picked.reduce((s, p) => s + VB[scriptKindOf(p.kind ?? unlocked.kind)], 0) +
-              34 * (outputs.length + 1)) *
-              feeRate,
+            txcVsizeFor(
+              picked.map((p) => scriptKindOf(p.kind ?? unlocked.kind)),
+              [...outputs.map((o) => o.address), account.data.nextChangeAddress],
+            ) * feeRate,
           );
           if (acc >= target + fee) break;
         }

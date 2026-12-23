@@ -17,7 +17,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { BIP32Interface } from "bip32";
 import type { AccountSnapshot } from "./scan";
 import { buildAndSignTx, DUST_SATS } from "./wallet";
-import { txcFeeRate, TXC_P2PKH_INPUT_VB } from "./fees";
+import { txcFeeRate, txcVsizeFor, TXC_P2PKH_OUTPUT_VB } from "./fees";
 import { broadcastTx, getFeeEstimates } from "./mempool";
 import { scriptKindOf, DERIVATION_PATHS, type DerivationKind } from "./network";
 import { filterReserved, reserveOutpoints } from "./spent-outpoints";
@@ -27,11 +27,16 @@ import type { TxcTokenMeta } from "./tokens";
 /** Omni reference-output dust, matching the send screen. */
 const OMNI_DUST_SATS = DUST_SATS;
 
-/** Rough vbytes for a 1-in / 2-out Omni send, per script type. */
+/**
+ * Worst-case vbytes for a 1-in / 2-out Omni send, per script type, with both
+ * outputs sized as legacy (34): the recipient of a token send is usually a
+ * T… address and the change goes back to the holder.
+ */
+const OMNI_PAYLOAD_BYTES = 20;
 const OMNI_VBYTES: Record<"bip84" | "bip49" | "bip44", number> = {
-  bip84: 11 + 68 + 31 * 2 + 31,
-  bip49: 11 + 91 + 32 * 2 + 31,
-  bip44: 10 + TXC_P2PKH_INPUT_VB + 34 * 2 + 31,
+  bip84: txcVsizeFor(["bip84"], [], OMNI_PAYLOAD_BYTES) + 2 * TXC_P2PKH_OUTPUT_VB,
+  bip49: txcVsizeFor(["bip49"], [], OMNI_PAYLOAD_BYTES) + 2 * TXC_P2PKH_OUTPUT_VB,
+  bip44: txcVsizeFor(["bip44"], [], OMNI_PAYLOAD_BYTES) + 2 * TXC_P2PKH_OUTPUT_VB,
 };
 /** Extra headroom so a fee bump between top-up and payment can't strand it. */
 const HEADROOM = 2;
@@ -134,16 +139,16 @@ export async function topUpTokenHolders(params: TopUpParams): Promise<string | n
   if (spendable.length === 0) return null;
 
   const needed = outputs.reduce((s, o) => s + o.valueSats, 0);
-  const base = scriptKindOf(walletKind);
-  const perInput = { bip84: 68, bip49: 91, bip44: TXC_P2PKH_INPUT_VB }[base];
-  const perOutput = { bip84: 31, bip49: 32, bip44: 34 }[base];
   const inputs: typeof spendable = [];
   let acc = 0;
   let feeSats = 0;
   for (const u of spendable) {
     inputs.push(u);
     acc += u.value;
-    const vsize = 11 + perInput * inputs.length + perOutput * (outputs.length + 1);
+    const vsize = txcVsizeFor(
+      inputs.map((i) => scriptKindOf(i.kind ?? walletKind)),
+      [...outputs.map((o) => o.address), changeAddress],
+    );
     feeSats = Math.ceil(vsize * feeRate);
     if (acc >= needed + feeSats + DUST_SATS) break;
   }

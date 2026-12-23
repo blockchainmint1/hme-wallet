@@ -340,7 +340,8 @@ async function sweepUtxo(
       : fees
         ? Math.max(m.minFeeRate, Math.ceil(fees.halfHourFee), Math.ceil(fees.minimumFee ?? 0))
         : Math.max(m.minFeeRate, m.ticker === "ISK" ? 10 : 1);
-  const vbytes = 11 + inputs.length * (m.purpose === 84 ? 68 : 149) + 34;
+  // Worst-case sizes: a P2WPKH input is 68.5 vbytes with a 72-byte signature.
+  const vbytes = 11 + inputs.length * (m.purpose === 84 ? 69 : 149) + 34;
   const total = inputs.reduce((s, u) => s + u.value, 0);
   const send = total - vbytes * rate;
   const early = pocketSweepFeeProblem(vbytes * rate, vbytes);

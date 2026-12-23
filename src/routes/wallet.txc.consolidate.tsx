@@ -17,7 +17,7 @@ import { AlertTriangle, ExternalLink, Layers } from "lucide-react";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { scanAccount, type AccountUtxo } from "@/lib/txc/scan";
 import { buildAndSignTx, type UtxoInput } from "@/lib/txc/wallet";
-import { txcFeeRate, TXC_P2PKH_INPUT_VB } from "@/lib/txc/fees";
+import { txcFeeRate, txcVsizeFor } from "@/lib/txc/fees";
 import {
   DERIVATION_PATHS,
   TXC_NETWORK,
@@ -89,12 +89,8 @@ const OMNI_DUST_SATS = 10_000;
  * the miners rather than leaving a tiny, uneconomic coin.
  */
 const CHANGE_MIN_SATS = OMNI_DUST_SATS;
-const VBYTES = {
-  bip84: { input: 68, output: 31, overhead: 11 },
-  bip49: { input: 91, output: 32, overhead: 11 },
-  bip44: { input: TXC_P2PKH_INPUT_VB, output: 34, overhead: 10 },
-} as const;
-const OMNI_OP_RETURN_VBYTES = 31;
+/** Omni Simple Send payload (16 bytes) plus the 4-byte 'omni' marker. */
+const OMNI_PAYLOAD_BYTES = 20;
 
 function kindFromPath(path: string): DerivationKind | null {
   for (const [kind, prefix] of Object.entries(DERIVATION_PATHS)) {
@@ -115,10 +111,9 @@ function scriptHexFor(pubkey: Uint8Array, kind: DerivationKind): string | undefi
   return Array.from(out, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Vsize of a one-input Omni send with `nOut` payment outputs. */
-function omniVsize(kind: DerivationKind, nOut: number): number {
-  const v = VBYTES[scriptKindOf(kind)];
-  return v.overhead + v.input + v.output * nOut + OMNI_OP_RETURN_VBYTES;
+/** Worst-case vsize of a one-input Omni send paying `outputs` (recipient, then change if any). */
+function omniVsize(kind: DerivationKind, outputs: readonly string[]): number {
+  return txcVsizeFor([scriptKindOf(kind)], outputs, OMNI_PAYLOAD_BYTES);
 }
 
 interface Holder {
@@ -222,7 +217,7 @@ function ConsolidatePage() {
         const best = utxos
           .filter((u) => u.address === a.address)
           .sort((x, y) => y.value - x.value)[0];
-        const need = OMNI_DUST_SATS + Math.ceil(omniVsize(a.kind, 1) * feeRate);
+        const need = OMNI_DUST_SATS + Math.ceil(omniVsize(a.kind, [destination]) * feeRate);
         const usable = best && best.value >= need ? best : undefined;
         return {
           address: a.address,
@@ -245,7 +240,7 @@ function ConsolidatePage() {
   const fundingTotal = needFunding.reduce((s, h) => s + h.fundSats, 0);
   const transferCost = holders
     .filter((h) => h.fundSats === 0)
-    .reduce((s, h) => s + OMNI_DUST_SATS + Math.ceil(omniVsize(h.kind, 1) * feeRate), 0);
+    .reduce((s, h) => s + OMNI_DUST_SATS + Math.ceil(omniVsize(h.kind, [destination ?? ""]) * feeRate), 0);
 
   const [steps, setSteps] = useState<Step[]>([]);
   const [busy, setBusy] = useState(false);
@@ -300,10 +295,10 @@ function ConsolidatePage() {
         for (const u of spendable) {
           picked.push(u);
           acc += u.value;
-          const vsize =
-            VBYTES[primary].overhead +
-            picked.reduce((s, p) => s + VBYTES[scriptKindOf(p.kind ?? unlocked.kind)].input, 0) +
-            VBYTES[primary].output * (outputs.length + 1);
+          const vsize = txcVsizeFor(
+            picked.map((p) => scriptKindOf(p.kind ?? unlocked.kind)),
+            [...outputs.map((o) => o.address), account.data.nextChangeAddress],
+          );
           feeSats = Math.ceil(vsize * feeRate);
           if (acc >= targetOut + feeSats) break;
         }
@@ -370,7 +365,7 @@ function ConsolidatePage() {
           }
           if (!input) throw new Error("No TXC available at this address to pay the fee.");
 
-          const twoOutVsize = omniVsize(h.kind, 2);
+          const twoOutVsize = omniVsize(h.kind, [destination, h.address]);
           let feeSats = Math.ceil(twoOutVsize * feeRate);
           let change = input.value - OMNI_DUST_SATS - feeSats;
           if (change < CHANGE_MIN_SATS) {

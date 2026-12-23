@@ -92,11 +92,14 @@ export function buildAndSignWifTx(args: {
   };
 }
 
-// Rough vbytes per input/output by address type. Matches wallet.send.tsx.
+// Worst-case vbytes per input by address type (72-byte signatures), and every
+// output sized as legacy (34) since the recipient's type isn't known here.
+// Over-estimating costs a base unit or two; under-estimating at 1 sat/vB
+// leaves the fee below the relay minimum.
 const VBYTES = {
-  bip84: { input: 68, output: 31, overhead: 11 },
-  bip49: { input: 91, output: 32, overhead: 11 },
-  bip44: { input: 148, output: 34, overhead: 10 },
+  bip84: { input: 69, output: 34, overhead: 11 },
+  bip49: { input: 92, output: 34, overhead: 11 },
+  bip44: { input: 149, output: 34, overhead: 10 },
 } as const;
 
 export function estimateWifVsize(kind: WifAddressKind, nIn: number, nOut: number): number {

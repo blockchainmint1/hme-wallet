@@ -8,7 +8,7 @@ import { z } from "zod";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { scanAccount } from "@/lib/txc/scan";
 import { buildAndSignTx, DUST_SATS, type UtxoInput } from "@/lib/txc/wallet";
-import { txcFeeRate, TXC_P2PKH_INPUT_VB } from "@/lib/txc/fees";
+import { txcFeeRate, txcVsizeFor } from "@/lib/txc/fees";
 import { filterReserved, reserveOutpoints } from "@/lib/txc/spent-outpoints";
 import { scriptKindOf, DERIVATION_PATHS, type DerivationKind } from "@/lib/txc/network";
 import {
@@ -96,36 +96,31 @@ function isValidTxcAddress(addr: string): boolean {
   }
 }
 
-// Rough vbytes per input/output by address type. Used for fee estimation.
-const VBYTES = {
-  bip84: { input: 68, output: 31, overhead: 11 },
-  bip49: { input: 91, output: 32, overhead: 11 },
-  bip44: { input: TXC_P2PKH_INPUT_VB, output: 34, overhead: 10 },
-} as const;
-
 // OP_RETURN with Omni payload (20 bytes data) ≈ 30 vbytes on the wire.
-const OMNI_OP_RETURN_VBYTES = 31;
+const OMNI_PAYLOAD_BYTES = 20;
 // TXC dust threshold used for the Omni reference output. Matches CryptoPOP.
 const OMNI_DUST_SATS = DUST_SATS;
 
 /**
+ * Worst-case virtual size of a payment from these coins to these addresses.
  * Inputs can come from different derivation branches (SLIP-0044 696969' and
- * the legacy 0' paths), and those branches can have different script types,
- * so size each input by its own kind and only fall back to the wallet's
- * primary kind when an input doesn't carry one.
+ * the legacy 0' paths), so each is sized by its own script type at its largest
+ * signature; each output is sized by the DESTINATION script (34 vbytes for a
+ * legacy T… address, 31 for txc1), not by the wallet's own type. Sizing
+ * outputs by the sender's type undercounted legacy recipients by 3 vbytes
+ * each, which at 1 sat/vB tripped the signed-size floor (ticket #02fea3e1).
  */
 function estimateVsizeFor(
   primaryKind: DerivationKind,
   inputs: { kind?: DerivationKind }[],
-  nOut: number,
+  outputAddresses: readonly string[],
   withOmni = false,
 ): number {
-  const base = VBYTES[scriptKindOf(primaryKind)];
-  const inputBytes = inputs.reduce(
-    (sum, u) => sum + VBYTES[scriptKindOf(u.kind ?? primaryKind)].input,
-    0,
+  return txcVsizeFor(
+    inputs.map((u) => scriptKindOf(u.kind ?? primaryKind)),
+    outputAddresses,
+    withOmni ? OMNI_PAYLOAD_BYTES : 0,
   );
-  return base.overhead + inputBytes + base.output * nOut + (withOmni ? OMNI_OP_RETURN_VBYTES : 0);
 }
 
 /** Change smaller than the dust threshold is non-standard on TXC — burn it to fee. */
@@ -150,10 +145,9 @@ function scriptHexFor(pubkey: Uint8Array, kind: DerivationKind): string | undefi
   return Array.from(out, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Vsize of a one-input, one-output Omni send. */
-function omniVsize(kind: DerivationKind): number {
-  const v = VBYTES[scriptKindOf(kind)];
-  return v.overhead + v.input + v.output + OMNI_OP_RETURN_VBYTES;
+/** Vsize of a one-input Omni send: dust output to the recipient, TXC change back to the holder. */
+function omniVsize(kind: DerivationKind, recipient: string, holder: string): number {
+  return txcVsizeFor([scriptKindOf(kind)], [recipient, holder], OMNI_PAYLOAD_BYTES);
 }
 
 type Stage =
@@ -442,6 +436,8 @@ export function SendPage({
   const feeRate = txcFeeRate(fees.data, feeTier);
 
   function review(e: React.FormEvent) {
+    // Unknown change address (account still loading) estimates as a legacy output, the largest.
+    const changeAddr = account.data?.nextChangeAddress ?? "";
     e.preventDefault();
     setError(null);
     const cleanTo = to.trim();
@@ -517,7 +513,7 @@ export function SendPage({
           );
           return;
         }
-        const need = OMNI_DUST_SATS + Math.ceil(omniVsize(info.kind) * feeRate);
+        const need = OMNI_DUST_SATS + Math.ceil(omniVsize(info.kind, to.trim(), senderAddress) * feeRate);
         // Headroom so a fee bump between planning and broadcast can't strand it.
         const fundSats = Math.ceil(need * 1.4);
         const picked: typeof sorted = [];
@@ -526,7 +522,9 @@ export function SendPage({
         for (const u of otherUtxos) {
           picked.push(u);
           acc += u.value;
-          fundFee = Math.ceil(estimateVsizeFor(unlocked.kind, picked, 2) * feeRate);
+          fundFee = Math.ceil(
+            estimateVsizeFor(unlocked.kind, picked, [senderAddress, changeAddr]) * feeRate,
+          );
           if (acc >= fundSats + fundFee) break;
         }
         if (acc < fundSats + fundFee) {
@@ -537,7 +535,7 @@ export function SendPage({
         }
         setStage({
           kind: "review",
-          vsize: omniVsize(info.kind),
+          vsize: omniVsize(info.kind, to.trim(), senderAddress),
           feeSats: fundSats - OMNI_DUST_SATS,
           selected: picked.length,
           senderAddress,
@@ -557,7 +555,7 @@ export function SendPage({
       for (const u of ordered) {
         picked.push(u);
         acc += u.value;
-        vsize = estimateVsizeFor(unlocked.kind, picked, 2, true);
+        vsize = estimateVsizeFor(unlocked.kind, picked, [to.trim(), senderAddress], true);
         feeSats = Math.ceil(vsize * feeRate);
         if (acc >= OMNI_DUST_SATS + feeSats + OMNI_DUST_SATS) break;
       }
@@ -584,7 +582,7 @@ export function SendPage({
         setError("No funds available.");
         return;
       }
-      const vsize = estimateVsizeFor(unlocked.kind, sorted, 1);
+      const vsize = estimateVsizeFor(unlocked.kind, sorted, [to.trim()]);
       const feeSats = Math.ceil(vsize * feeRate);
       const outSats = totalAvailable - feeSats;
       if (outSats <= DUST_SATS) {
@@ -609,7 +607,7 @@ export function SendPage({
     for (const u of sorted) {
       picked.push(u);
       acc += u.value;
-      vsize = estimateVsizeFor(unlocked.kind, picked, 2);
+      vsize = estimateVsizeFor(unlocked.kind, picked, [to.trim(), changeAddr]);
       feeSats = Math.ceil(vsize * feeRate);
       if (acc >= amountSats + feeSats) break;
     }

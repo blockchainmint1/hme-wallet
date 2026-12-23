@@ -20,7 +20,7 @@ import { ArrowLeft, ArrowRightLeft, Check, Copy, ExternalLink, Pickaxe } from "l
 import { useWallet } from "@/lib/txc/wallet-context";
 import { scanAccount, type AccountUtxo } from "@/lib/txc/scan";
 import { buildAndSignTx, deriveAddress } from "@/lib/txc/wallet";
-import { txcFeeRate, TXC_P2PKH_INPUT_VB } from "@/lib/txc/fees";
+import { txcFeeRate, txcVsizeFor } from "@/lib/txc/fees";
 import { reserveOutpoints } from "@/lib/txc/spent-outpoints";
 import {
   DERIVATION_PATHS,
@@ -66,11 +66,6 @@ export const Route = createFileRoute("/wallet/txc/migrate")({
 
 const TARGET_KIND = "bip44" as const;
 const DUST_SATS = 10_000;
-const VBYTES = {
-  bip84: { input: 68, output: 31, overhead: 11 },
-  bip49: { input: 91, output: 32, overhead: 11 },
-  bip44: { input: TXC_P2PKH_INPUT_VB, output: 34, overhead: 10 },
-} as const;
 
 const BRANCH_LABEL: Record<DerivationKind, string> = {
   bip84: "Native segwit (txc1…)",
@@ -160,11 +155,10 @@ function MigratePage() {
   const sweepTotal = sweepable.reduce((s, u) => s + u.value, 0);
   const estFee = useMemo(() => {
     if (sweepable.length === 0) return 0;
-    const out = VBYTES[TARGET_KIND].output;
-    const vsize =
-      VBYTES[TARGET_KIND].overhead +
-      sweepable.reduce((s, u) => s + VBYTES[scriptKindOf(u.kind ?? TARGET_KIND)].input, 0) +
-      out;
+    const vsize = txcVsizeFor(
+      sweepable.map((u) => scriptKindOf(u.kind ?? TARGET_KIND)),
+      destination ? [destination] : [],
+    );
     return Math.ceil(vsize * feeRate);
   }, [sweepable, feeRate]);
   const receiveSats = sweepTotal - estFee;
@@ -190,10 +184,10 @@ function MigratePage() {
       );
       if (inputs.length === 0) throw new Error("Nothing left to move — your coins are already on the main path.");
       const total = inputs.reduce((s, u) => s + u.value, 0);
-      const vsize =
-        VBYTES[TARGET_KIND].overhead +
-        inputs.reduce((s, u) => s + VBYTES[scriptKindOf(u.kind ?? TARGET_KIND)].input, 0) +
-        VBYTES[TARGET_KIND].output;
+      const vsize = txcVsizeFor(
+        inputs.map((u) => scriptKindOf(u.kind ?? TARGET_KIND)),
+        [destination],
+      );
       const feeSats = Math.ceil(vsize * feeRate);
       const value = total - feeSats;
       if (value <= DUST_SATS) throw new Error("The amount left after fees is too small to move.");

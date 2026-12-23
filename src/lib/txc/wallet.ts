@@ -17,7 +17,7 @@ import {
 } from "@scure/bip39";
 import { wordlist as englishWordlist } from "@scure/bip39/wordlists/english.js";
 import { BIP32Factory, type BIP32Interface } from "bip32";
-import { payments, Psbt } from "bitcoinjs-lib";
+import { payments, Psbt, type Transaction } from "bitcoinjs-lib";
 import { extractEntropy, wipe } from "./entropy";
 import { TXC_NETWORK, DERIVATION_PATHS, scriptKindOf, type DerivationKind } from "./network";
 
@@ -194,6 +194,15 @@ export const DUST_SATS = 10_000;
 /** TXC fee-rate ceiling (sat/vB), matching the Cold Storage TSD limit. */
 export const TXC_MAX_FEE_RATE = 5_000;
 
+
+/**
+ * How far buildAndSignTx may raise a fee on its own to reach the 1 sat/vB
+ * floor: a handful of vbytes of estimation error, never a large silent increase.
+ */
+export function txcFeeFloorBumpCap(vsize: number): number {
+  return 8 + Math.ceil(vsize / 16);
+}
+
 export function buildAndSignTx(args: {
   root: BIP32Interface;
   kind: AddressKind;
@@ -221,15 +230,6 @@ export function buildAndSignTx(args: {
 
   const totalIn = inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = outputs.reduce((s, o) => s + o.valueSats, 0);
-  let feeSats = args.feeSats;
-  let changeSats = totalIn - totalOut - feeSats;
-  if (changeSats < 0) throw new Error("Insufficient funds for outputs + fee");
-  // Dust change would make the whole transaction non-standard — pay it to the
-  // miners instead of writing an unspendable output.
-  if (changeSats > 0 && changeSats < dustSats) {
-    feeSats += changeSats;
-    changeSats = 0;
-  }
   for (const o of outputs) {
     if (o.valueSats < dustSats) {
       throw new Error(
@@ -238,66 +238,100 @@ export function buildAndSignTx(args: {
     }
   }
 
-
-  const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
-
-  for (const u of inputs) {
-    const uKind = u.kind ?? kind;
-    const uScript = scriptKindOf(uKind);
-    const base: Parameters<typeof psbt.addInput>[0] = { hash: u.txid, index: u.vout };
-    if (uScript === "bip84") {
-      if (!u.witnessScriptHex) throw new Error("witnessScriptHex required for BIP84 input");
-      base.witnessUtxo = {
-        script: hexToBytes(u.witnessScriptHex),
-        value: BigInt(u.value),
-      };
-    } else if (uScript === "bip49") {
-      if (!u.witnessScriptHex) throw new Error("witnessScriptHex required for BIP49 input");
-      const node = root.derivePath(`${DERIVATION_PATHS[uKind]}/${u.change}/${u.index}`);
-      const inner = payments.p2wpkh({ pubkey: node.publicKey, network: TXC_NETWORK });
-      base.witnessUtxo = {
-        script: hexToBytes(u.witnessScriptHex),
-        value: BigInt(u.value),
-      };
-      base.redeemScript = inner.output;
-    } else {
-      if (!u.nonWitnessUtxoHex) throw new Error("nonWitnessUtxoHex required for legacy input");
-      base.nonWitnessUtxo = hexToBytes(u.nonWitnessUtxoHex);
+  /** Build and sign once for a given fee; returns the signed tx and the fee/change actually used. */
+  const attempt = (requestedFee: number) => {
+    let feeSats = requestedFee;
+    let changeSats = totalIn - totalOut - feeSats;
+    if (changeSats < 0) throw new Error("Insufficient funds for outputs + fee");
+    // Dust change would make the whole transaction non-standard — pay it to the
+    // miners instead of writing an unspendable output.
+    if (changeSats > 0 && changeSats < dustSats) {
+      feeSats += changeSats;
+      changeSats = 0;
     }
-    psbt.addInput(base);
-  }
 
-  if (opReturnData) {
-    // bitcoinjs-lib accepts Uint8Array here; avoid Buffer to stay browser-safe (mobile WebViews).
-    const embed = payments.embed({ data: [opReturnData as unknown as Buffer] });
-    if (!embed.output) throw new Error("Failed to build OP_RETURN output");
-    psbt.addOutput({ script: embed.output, value: 0n });
-  }
-  for (const o of outputs) psbt.addOutput({ address: o.address, value: BigInt(o.valueSats) });
-  if (changeSats > 0) psbt.addOutput({ address: changeAddress, value: BigInt(changeSats) });
+    const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
 
+    for (const u of inputs) {
+      const uKind = u.kind ?? kind;
+      const uScript = scriptKindOf(uKind);
+      const base: Parameters<typeof psbt.addInput>[0] = { hash: u.txid, index: u.vout };
+      if (uScript === "bip84") {
+        if (!u.witnessScriptHex) throw new Error("witnessScriptHex required for BIP84 input");
+        base.witnessUtxo = {
+          script: hexToBytes(u.witnessScriptHex),
+          value: BigInt(u.value),
+        };
+      } else if (uScript === "bip49") {
+        if (!u.witnessScriptHex) throw new Error("witnessScriptHex required for BIP49 input");
+        const node = root.derivePath(`${DERIVATION_PATHS[uKind]}/${u.change}/${u.index}`);
+        const inner = payments.p2wpkh({ pubkey: node.publicKey, network: TXC_NETWORK });
+        base.witnessUtxo = {
+          script: hexToBytes(u.witnessScriptHex),
+          value: BigInt(u.value),
+        };
+        base.redeemScript = inner.output;
+      } else {
+        if (!u.nonWitnessUtxoHex) throw new Error("nonWitnessUtxoHex required for legacy input");
+        base.nonWitnessUtxo = hexToBytes(u.nonWitnessUtxoHex);
+      }
+      psbt.addInput(base);
+    }
 
-  // Sign every input with its derived key.
-  inputs.forEach((u, i) => {
-    const node = root.derivePath(`${DERIVATION_PATHS[u.kind ?? kind]}/${u.change}/${u.index}`);
-    if (!node.privateKey) throw new Error("Missing private key during signing");
-    psbt.signInput(i, {
-      publicKey: node.publicKey,
-      sign: (hash) => ecc.sign(hash, node.privateKey!),
+    if (opReturnData) {
+      // bitcoinjs-lib accepts Uint8Array here; avoid Buffer to stay browser-safe (mobile WebViews).
+      const embed = payments.embed({ data: [opReturnData as unknown as Buffer] });
+      if (!embed.output) throw new Error("Failed to build OP_RETURN output");
+      psbt.addOutput({ script: embed.output, value: 0n });
+    }
+    for (const o of outputs) psbt.addOutput({ address: o.address, value: BigInt(o.valueSats) });
+    if (changeSats > 0) psbt.addOutput({ address: changeAddress, value: BigInt(changeSats) });
+
+    // Sign every input with its derived key.
+    inputs.forEach((u, i) => {
+      const node = root.derivePath(`${DERIVATION_PATHS[u.kind ?? kind]}/${u.change}/${u.index}`);
+      if (!node.privateKey) throw new Error("Missing private key during signing");
+      psbt.signInput(i, {
+        publicKey: node.publicKey,
+        sign: (hash) => ecc.sign(hash, node.privateKey!),
+      });
     });
-  });
 
-  psbt.finalizeAllInputs();
-  const tx = psbt.extractTransaction();
+    psbt.finalizeAllInputs();
+    return { tx: psbt.extractTransaction(), feeSats, changeSats };
+  };
+
+  // The only exact size is the signed one. If the pre-sign estimate came out a
+  // few vbytes short (a legacy recipient paid from a segwit wallet, a 72-byte
+  // signature), raise the fee by the shortfall out of the change and sign again
+  // rather than refuse; the bump is capped so a badly wrong fee is still refused.
+  let requested = args.feeSats;
+  let bumped = 0;
+  let tx: Transaction;
+  let feeSats: number;
+  let changeSats: number;
+  for (let round = 0; ; round++) {
+    const built = attempt(requested);
+    const vsize = built.tx.virtualSize();
+    const floor = Math.ceil(vsize * TXC_MIN_RELAY_SAT_VB);
+    if (built.feeSats >= floor) {
+      ({ tx, feeSats, changeSats } = built);
+      break;
+    }
+    const shortfall = floor - built.feeSats;
+    const cap = txcFeeFloorBumpCap(vsize);
+    // Floor: the node rejects anything under 1 sat per vbyte of the real signed
+    // size. Refuse locally rather than broadcast a payment that can't relay.
+    if (round >= 3 || bumped + shortfall > cap || totalIn - totalOut - (requested + shortfall) < 0) {
+      throw new Error("The TXC network fee came out below the network minimum, so nothing was sent. Please try again.");
+    }
+    requested += shortfall;
+    bumped += shortfall;
+  }
   // Safety ceiling for every TXC payment (send, send-to-many, consolidate,
   // migrate, top-up, extension). Normal fees are ~1 sat/vB.
   if (feeSats / tx.virtualSize() >= TXC_MAX_FEE_RATE) {
     throw new Error(`The TXC network fee is unusually high (${TXC_MAX_FEE_RATE.toLocaleString()} sats per byte or more), so nothing was sent.`);
-  }
-  // Floor: the node rejects anything under 1 sat per vbyte of the real signed
-  // size. Refuse locally rather than broadcast a payment that can't relay.
-  if (feeSats < Math.ceil(tx.virtualSize() * TXC_MIN_RELAY_SAT_VB)) {
-    throw new Error("The TXC network fee came out below the network minimum, so nothing was sent. Please try again.");
   }
   return {
     hex: tx.toHex(),
