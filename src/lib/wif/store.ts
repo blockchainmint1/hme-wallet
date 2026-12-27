@@ -1,5 +1,6 @@
 import { safeSetItem } from "@/lib/storage/safe-set";
-import { scopedKey } from "@/lib/profiles";
+import { activeProfileId, scopedKey } from "@/lib/profiles";
+import { completeStagedWrites } from "@/lib/txc/upgrade-journal";
 /**
  * Persistence for imported single-key (WIF) wallets.
  *
@@ -29,10 +30,18 @@ export interface WifWalletEntry {
 
 const STORAGE_KEY_BASE = "hme.wif.v1";
 /** Namespaced per wallet profile (default profile keeps the original key). */
-function STORAGE_KEY(): string {
-  return scopedKey(STORAGE_KEY_BASE);
+export function wifStorageKey(profileId: string = activeProfileId()): string {
+  return scopedKey(STORAGE_KEY_BASE, profileId);
 }
 export const WIF_CHANGED_EVENT = "hme:wif-changed";
+const CHAINS: ReadonlySet<string> = new Set<WifChain>(["txc", "isk", "ltc", "doge"]);
+
+export class WifStoreDamagedError extends Error {
+  constructor() {
+    super("The imported-key records on this device can't be read, so nothing was changed. Restore from your own key backups or contact support before importing again.");
+    this.name = "WifStoreDamagedError";
+  }
+}
 
 function b64enc(u: Uint8Array): string {
   let s = "";
@@ -66,32 +75,81 @@ async function wrapKeyFromRoot(root: BIP32Interface): Promise<{ key: CryptoKey; 
   return { key, fp };
 }
 
-function safeParse(raw: string | null): WifWalletEntry[] {
-  if (!raw) return [];
+function isEntry(w: unknown): w is WifWalletEntry {
+  const e = w as Partial<WifWalletEntry> | null;
+  return (
+    !!e &&
+    typeof e === "object" &&
+    typeof e.id === "string" &&
+    typeof e.address === "string" &&
+    typeof e.chain === "string" &&
+    CHAINS.has(e.chain) &&
+    typeof e.ct === "string" &&
+    typeof e.iv === "string"
+  );
+}
+
+/**
+ * What the store holds: the entries this build understands, and every other
+ * record exactly as found. A record this build cannot read is still someone's
+ * encrypted key, so it is carried through every write rather than dropped.
+ */
+export function readWifStore(raw: string | null): { entries: WifWalletEntry[]; foreign: unknown[] } {
+  if (raw === null || raw === "") return { entries: [], foreign: [] };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (w): w is WifWalletEntry =>
-        !!w &&
-        typeof w.id === "string" &&
-        typeof w.address === "string" &&
-        (w.chain === "txc" || w.chain === "isk") &&
-        typeof w.ct === "string",
-    );
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new WifStoreDamagedError();
+  }
+  if (!Array.isArray(parsed)) throw new WifStoreDamagedError();
+  const entries: WifWalletEntry[] = [];
+  const foreign: unknown[] = [];
+  for (const w of parsed) (isEntry(w) ? entries : foreign).push(w);
+  return { entries, foreign };
+}
+
+function readKey(key: string): { entries: WifWalletEntry[]; foreign: unknown[] } {
+  return readWifStore(localStorage.getItem(key));
+}
+
+/** The readable imported keys. A damaged store lists as empty; every write refuses to touch it. */
+export function listWifWallets(): WifWalletEntry[] {
+  if (typeof localStorage === "undefined") return [];
+  const key = wifStorageKey();
+  try {
+    completeStagedWrites(activeProfileId());
+  } catch {
+    /* journal kept */
+  }
+  try {
+    return readKey(key).entries;
   } catch {
     return [];
   }
 }
 
-export function listWifWallets(): WifWalletEntry[] {
-  if (typeof localStorage === "undefined") return [];
-  return safeParse(localStorage.getItem(STORAGE_KEY()));
+/** True when the store exists but cannot be read. */
+export function wifStoreDamaged(): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    readKey(wifStorageKey());
+    return false;
+  } catch {
+    return true;
+  }
 }
 
-/** Throws StorageFullError when the list can't be saved: an imported key must never appear saved when it isn't. */
-function persist(list: WifWalletEntry[]) {
-  safeSetItem(STORAGE_KEY(), JSON.stringify(list), localStorage);
+/**
+ * Write the list to `key`, keeping every record this build could not read.
+ * Throws StorageFullError when the list can't be saved: an imported key must
+ * never appear saved when it isn't; throws WifStoreDamagedError rather than
+ * overwrite a store it could not parse.
+ */
+function persist(key: string, list: WifWalletEntry[], foreign: unknown[]) {
+  const text = JSON.stringify([...list, ...foreign]);
+  safeSetItem(key, text, localStorage);
+  if (localStorage.getItem(key) !== text) throw new Error("The imported-key record did not save.");
   try { window.dispatchEvent(new CustomEvent(WIF_CHANGED_EVENT)); } catch { /* no window */ }
 }
 
@@ -111,18 +169,23 @@ export async function addWifWallet(
   },
   root: BIP32Interface,
 ): Promise<WifWalletEntry> {
-  const list = listWifWallets();
-  const dupe = list.find((w) => w.address === input.address && w.chain === input.chain);
-  if (dupe) return dupe;
+  // The store this import belongs to is fixed now, before any await.
+  const storeKey = wifStorageKey();
+  const { entries: list, foreign } = readKey(storeKey);
   const { key, fp } = await wrapKeyFromRoot(root);
+  const dupe = list.find((w) => w.address === input.address && w.chain === input.chain);
+  // Already here under this wallet's key: nothing to do. Under another key
+  // (a leftover from a deleted wallet) it is unusable, so the fresh import
+  // replaces it.
+  if (dupe && dupe.fp === fp) return dupe;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const pt = new TextEncoder().encode(input.wif);
   const ct = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv: toAB(iv) }, key, toAB(pt)),
   );
   const entry: WifWalletEntry = {
-    id: newId(),
-    label: input.label.trim() || defaultLabel(input.chain, input.address),
+    id: dupe?.id ?? newId(),
+    label: input.label.trim() || dupe?.label || defaultLabel(input.chain, input.address),
     chain: input.chain,
     kind: input.kind,
     address: input.address,
@@ -132,7 +195,10 @@ export async function addWifWallet(
     iv: b64enc(iv),
     fp,
   };
-  persist([...list, entry]);
+  const { entries: now, foreign: foreignNow } = readKey(storeKey);
+  if (JSON.stringify(now) !== JSON.stringify(list) || JSON.stringify(foreignNow) !== JSON.stringify(foreign))
+    throw new Error("The imported keys changed while this one was being saved. Try again.");
+  persist(storeKey, dupe ? list.map((w) => (w.id === dupe.id ? entry : w)) : [...list, entry], foreign);
   return entry;
 }
 
@@ -150,16 +216,19 @@ export async function revealWif(entry: WifWalletEntry, root: BIP32Interface): Pr
 }
 
 /**
- * Re-encrypt every stored WIF with a new wrapping key. Used when a key-only
- * wallet is upgraded to a seed-phrase wallet: the old anchor root decrypts the
- * WIFs, then the new seed-derived root re-encrypts them.
+ * Re-encrypt every stored WIF under a new wrapping key and return the text
+ * the store should hold, or null when there is nothing to rewrap. Writes
+ * nothing: the caller commits it together with the new wallet envelope
+ * (see upgradeKeyOnlyToSeed). Every readable record must decrypt under the
+ * old root; records this build cannot read are carried through unchanged.
  */
-export async function reencryptAllWifs(
+export async function rewrapAllWifs(
   oldRoot: BIP32Interface,
   newRoot: BIP32Interface,
-): Promise<void> {
-  const list = listWifWallets();
-  if (list.length === 0) return;
+  profileId: string = activeProfileId(),
+): Promise<string | null> {
+  const { entries: list, foreign } = readKey(wifStorageKey(profileId));
+  if (list.length === 0 && foreign.length === 0) return null;
 
   const plaintexts: { entry: WifWalletEntry; wif: string }[] = [];
   for (const entry of list) {
@@ -177,15 +246,19 @@ export async function reencryptAllWifs(
     );
     next.push({ ...entry, ct: b64enc(ct), iv: b64enc(iv), fp });
   }
-  persist(next);
+  return JSON.stringify([...next, ...foreign]);
 }
 
 export function renameWifWallet(id: string, label: string) {
-  persist(listWifWallets().map((w) => (w.id === id ? { ...w, label: label.trim() || w.label } : w)));
+  const key = wifStorageKey();
+  const { entries, foreign } = readKey(key);
+  persist(key, entries.map((w) => (w.id === id ? { ...w, label: label.trim() || w.label } : w)), foreign);
 }
 
 export function removeWifWallet(id: string) {
-  persist(listWifWallets().filter((w) => w.id !== id));
+  const key = wifStorageKey();
+  const { entries, foreign } = readKey(key);
+  persist(key, entries.filter((w) => w.id !== id), foreign);
 }
 
 export function getWifWallet(id: string): WifWalletEntry | null {

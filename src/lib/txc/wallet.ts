@@ -8,6 +8,8 @@
  * All crypto runs locally in the browser. Seed material never leaves the device.
  */
 import { TXC_MIN_RELAY_SAT_VB } from "./fees";
+import { checkSignedFee, scriptFor, verifyInputs } from "@/lib/utxo/input-check";
+import { assertLiveSigner } from "@/lib/txc/live-signer";
 import * as ecc from "@bitcoinerlab/secp256k1";
 import {
   entropyToMnemonic,
@@ -203,6 +205,9 @@ export function txcFeeFloorBumpCap(vsize: number): number {
   return 8 + Math.ceil(vsize / 16);
 }
 
+/** The most one ordinary TXC transaction may pay in fees: 0.05 TXC. */
+export const TXC_MAX_FEE_SATS = 5_000_000n;
+
 export function buildAndSignTx(args: {
   root: BIP32Interface;
   kind: AddressKind;
@@ -226,7 +231,20 @@ export function buildAndSignTx(args: {
   dustSats?: number;
 }): { hex: string; txid: string; feeSats: number; changeSats: number } {
   const { root, kind, inputs, outputs, changeAddress, opReturnData } = args;
+  // A stale closure must not sign after the wallet locked or switched.
+  assertLiveSigner(root);
   const dustSats = args.dustSats ?? DUST_SATS;
+
+  // Every coin is checked against its own previous transaction (value and
+  // script) before anything is built, so an explorer's number can never
+  // become fee.
+  const prevouts = verifyInputs(inputs, (u) => {
+    const uKind = u.kind ?? kind;
+    const node = root.derivePath(`${DERIVATION_PATHS[uKind]}/${u.change}/${u.index}`);
+    const script = scriptKindOf(uKind);
+    const inputScript = script === "bip84" ? "p2wpkh" : script === "bip49" ? "p2sh-p2wpkh" : "p2pkh";
+    return { kind: inputScript, script: scriptFor(inputScript, node.publicKey, TXC_NETWORK) };
+  });
 
   const totalIn = inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = outputs.reduce((s, o) => s + o.valueSats, 0);
@@ -333,6 +351,9 @@ export function buildAndSignTx(args: {
   if (feeSats / tx.virtualSize() >= TXC_MAX_FEE_RATE) {
     throw new Error(`The TXC network fee is unusually high (${TXC_MAX_FEE_RATE.toLocaleString()} sats per byte or more), so nothing was sent.`);
   }
+  // The fee the signed bytes really pay, from authenticated values, must be
+  // the fee that was planned.
+  checkSignedFee(tx.toHex(), prevouts, feeSats, { maxFeeSats: TXC_MAX_FEE_SATS, maxRate: TXC_MAX_FEE_RATE });
   return {
     hex: tx.toHex(),
     txid: tx.getId(),

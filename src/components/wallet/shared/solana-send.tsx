@@ -13,7 +13,8 @@ import { AddressBookButton } from "@/components/wallet/AddressBookButton";
 import { RecipientSafetyNotice, useRecipientSafety } from "@/components/wallet/RecipientSafety";
 import { useWallet } from "@/lib/txc/wallet-context";
 import { deriveSolanaAccount, formatSol, isValidSolanaAddress, solToLamports, explorerTxUrl, SOLANA_FEE_RESERVE_LAMPORTS } from "@/lib/solana/network";
-import { getSolBalance, sendSol } from "@/lib/solana/api";
+import { getSolBalance, resolveSolanaSends, sendSol, SolanaSendUncertainError, unresolvedSolanaSends } from "@/lib/solana/api";
+import { assertSessionGeneration, sessionGeneration } from "@/lib/txc/session-cache";
 
 
 
@@ -26,6 +27,18 @@ export function SolanaSend({ search = {}, backTo = "/wallet" }: { search?: { to?
   const [amount, setAmount] = useState("");
   const [sending, setSending] = useState(false);
   const [signature, setSignature] = useState<string | null>(null);
+  const [uncertain, setUncertain] = useState<string | null>(null);
+  // Earlier sends whose outcome is unknown block a repeat until resolved.
+  const unresolved = useQuery({
+    queryKey: ["solana-unresolved", account?.address],
+    enabled: !!account,
+    refetchInterval: 15_000,
+    queryFn: async () => {
+      await resolveSolanaSends(account!.address).catch(() => undefined);
+      return unresolvedSolanaSends(account!.address);
+    },
+  });
+  const blockedByPending = (unresolved.data?.length ?? 0) > 0;
   const balance = useQuery({
     queryKey: ["solana-balance", account?.address],
     enabled: !!account,
@@ -42,14 +55,18 @@ export function SolanaSend({ search = {}, backTo = "/wallet" }: { search?: { to?
   const hasAmount = lamports > 0n;
 
   async function submit() {
-    if (!account || !validTo || !hasAmount || overBalance || safety.blocked || sending) return;
+    if (!account || !validTo || !hasAmount || overBalance || safety.blocked || sending || blockedByPending) return;
     setSending(true);
     try {
+      const generation = sessionGeneration();
+      assertSessionGeneration(generation);
       const tx = await sendSol(account, to, lamports);
       setSignature(tx);
       toast.success(`Sent ${amount} SOL`);
     } catch (error) {
+      if (error instanceof SolanaSendUncertainError) setUncertain(error.signature);
       toast.error(error instanceof Error ? error.message : "Send failed");
+      void unresolved.refetch();
     } finally { setSending(false); }
   }
 
@@ -63,7 +80,9 @@ export function SolanaSend({ search = {}, backTo = "/wallet" }: { search?: { to?
       <div className="space-y-2"><Label htmlFor="solana-to">Recipient address</Label><div className="flex gap-2"><Input id="solana-to" value={to} onChange={(e) => setTo(e.target.value.trim())} placeholder="Solana address" className="font-mono text-sm" autoCapitalize="none" autoCorrect="off" spellCheck={false} /><QrScanButton onScan={(raw) => setTo(raw.trim())} /><AddressBookButton chain="solana" onPick={setTo} /></div>{to && !validTo && <p className="text-xs text-destructive">That isn&apos;t a valid Solana address.</p>}<RecipientSafetyNotice safety={safety} /></div>
       <div className="space-y-2"><Label htmlFor="solana-amount">Amount</Label><Input id="solana-amount" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} inputMode="decimal" placeholder="0.00" />{overBalance && <p className="text-xs text-destructive">More than your balance, before network fee.</p>}</div>
       <p className="text-xs text-muted-foreground">Keep a little SOL in this wallet for the network fee.</p>
-      <Button className="w-full" size="lg" disabled={!account || !validTo || !hasAmount || overBalance || safety.blocked || sending} onClick={submit}>{sending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <SendIcon className="h-4 w-4 mr-2" />}Send SOL</Button>
+      {uncertain && <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2"><p>A transfer was broadcast but its result is not confirmed yet. Check it before sending again.</p><TxidCard txid={uncertain} explorerUrl={explorerTxUrl(uncertain)} label="Transaction signature" explorerLabel="View on Solscan" /></div>}
+      {blockedByPending && !uncertain && <p className="text-xs text-amber-500">An earlier transfer from this wallet is still unconfirmed. Sending is paused until the network reports its result.</p>}
+      <Button className="w-full" size="lg" disabled={!account || !validTo || !hasAmount || overBalance || safety.blocked || sending || blockedByPending} onClick={submit}>{sending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <SendIcon className="h-4 w-4 mr-2" />}Send SOL</Button>
     </CardContent></Card>
   </main>;
 }

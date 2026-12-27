@@ -252,7 +252,11 @@ async function broadcast(tx: UnsignedTx, signature: string): Promise<string> {
   if (res.result !== true) {
     throw new Error(decodeNodeMessage(res.message) ?? res.code ?? "Broadcast failed");
   }
-  return res.txid ?? tx.txID;
+  // The id we signed is the id that exists; a node reporting another one is
+  // not trusted, and the user is told what to look for.
+  if (res.txid && res.txid.toLowerCase() !== tx.txID.toLowerCase())
+    throw new Error(`The node accepted the transfer but reported a different transaction id (${res.txid}). Check ${tx.txID} on the explorer before sending again.`);
+  return tx.txID;
 }
 
 /** Build, sign and broadcast a native TRX transfer. Returns the txid. */
@@ -261,10 +265,13 @@ export async function sendTrx(
   from: string,
   to: string,
   amountSun: number,
+  /** Runs after the node-built transaction is verified and immediately before it is signed. */
+  beforeSign?: () => void | Promise<void>,
 ): Promise<string> {
   const tx = await buildTrxTransfer(from, to, amountSun);
   // The node built this; prove it is the transfer we asked for before signing.
   verifyUnsignedTronTx(tx, { type: "TransferContract", owner: from, to, amountSun: BigInt(amountSun) });
+  await beforeSign?.();
   return broadcast(tx, signTxId(tx.txID, privateKey));
 }
 
@@ -275,6 +282,7 @@ export async function sendTrc20(
   from: string,
   to: string,
   amount: bigint,
+  beforeSign?: () => void | Promise<void>,
 ): Promise<string> {
   const tx = await buildTrc20Transfer(token, from, to, amount);
   verifyUnsignedTronTx(tx, {
@@ -285,6 +293,7 @@ export async function sendTrc20(
     callValue: 0n,
     feeLimitSun: BigInt(TRC20_FEE_LIMIT_SUN),
   });
+  await beforeSign?.();
   return broadcast(tx, signTxId(tx.txID, privateKey));
 }
 

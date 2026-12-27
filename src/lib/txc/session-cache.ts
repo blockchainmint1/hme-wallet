@@ -14,6 +14,7 @@
  *    wallet-context.tsx; this module only stores what's needed to rehydrate.
  */
 import type { UnlockedWallet } from "./storage";
+import { activeProfileId } from "@/lib/profiles";
 
 const KEY = "txc.wallet.session.v2";
 export const AUTO_LOCK_MS = 5 * 60 * 1000; // 5 minutes
@@ -26,7 +27,39 @@ interface CachedPlain {
    * so switching vaults must not re-prompt while the session is alive.
    */
   password?: string;
+  /** The profile this session unlocked. A cached session for another profile is never rehydrated. */
+  profileId?: string;
   lastActiveAt: number;
+}
+
+/**
+ * The session generation: a counter that moves every time the unlocked
+ * context changes (unlock, lock, switch, delete, erase). Long-running work
+ * notes it before awaiting and checks it again before signing or writing, so
+ * nothing finishes on behalf of a wallet that is no longer the one open.
+ */
+let generation = 1;
+export function sessionGeneration(): number {
+  return generation;
+}
+export function bumpSessionGeneration(): number {
+  return ++generation;
+}
+export class SessionChangedError extends Error {
+  constructor(message = "The wallet was locked or changed while this was in progress. Nothing was sent. Unlock the intended wallet and try again.") {
+    super(message);
+    this.name = "SessionChangedError";
+  }
+}
+/** Throws unless the session is still the one captured as `expected` and still the same profile. */
+export function assertSessionGeneration(expected: number, profileId?: string): void {
+  if (generation !== expected) throw new SessionChangedError();
+  if (profileId !== undefined && activeProfileId() !== profileId) throw new SessionChangedError();
+  if (memPayload && Date.now() - memPayload.lastActiveAt > AUTO_LOCK_MS) throw new SessionChangedError();
+}
+/** The profile the live session belongs to, if any. */
+export function getSessionProfileId(): string | null {
+  return memPayload?.profileId ?? null;
 }
 
 interface CachedWire {
@@ -78,10 +111,11 @@ async function ensureKey(): Promise<CryptoKey | null> {
   }
 }
 
-export async function saveSession(wallet: UnlockedWallet, password?: string): Promise<void> {
+export async function saveSession(wallet: UnlockedWallet, password?: string, profileId: string = activeProfileId()): Promise<void> {
   const payload: CachedPlain = {
     wallet,
     password: password ?? memPayload?.password,
+    profileId,
     lastActiveAt: Date.now(),
   };
   memPayload = payload;
@@ -134,6 +168,12 @@ export async function loadSession(): Promise<UnlockedWallet | null> {
       clearSession();
       return null;
     }
+    if (memPayload.profileId !== undefined && memPayload.profileId !== activeProfileId()) {
+      // The active wallet changed under a live session (another tab, a
+      // deletion): this session no longer describes it.
+      clearSession();
+      return null;
+    }
     return memPayload.wallet;
   }
   const s = safeSession();
@@ -164,6 +204,10 @@ export async function loadSession(): Promise<UnlockedWallet | null> {
       unb64(wire.ct).slice().buffer as ArrayBuffer,
     );
     const parsed = JSON.parse(new TextDecoder().decode(pt)) as CachedPlain;
+    if (parsed.profileId !== undefined && parsed.profileId !== activeProfileId()) {
+      s.removeItem(KEY);
+      return null;
+    }
     memPayload = parsed;
     return parsed.wallet;
   } catch {
@@ -173,6 +217,7 @@ export async function loadSession(): Promise<UnlockedWallet | null> {
 }
 
 export function clearSession(): void {
+  bumpSessionGeneration();
   memPayload = null;
   memKey = null;
   const s = safeSession();

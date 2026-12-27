@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ password: vi.fn(), envelope: vi.fn(), save: vi.fn(), add: vi.fn() }));
+const mocks = vi.hoisted(() => ({ password: vi.fn(), envelope: vi.fn(), startup: vi.fn(), save: vi.fn(), add: vi.fn() }));
 vi.mock("./session-cache", () => ({ getSessionPassword: mocks.password }));
-vi.mock("./storage", () => ({ loadEnvelope: mocks.envelope, saveWallet: mocks.save, saveWalletToNewProfile: mocks.add }));
+vi.mock("./storage", () => ({ loadEnvelope: mocks.envelope, readWalletStartupState: mocks.startup, saveWallet: mocks.save, saveWalletToNewProfile: mocks.add }));
 import { managedSeedPassword, saveManagedSeedWallet } from "./managed-seed-save";
 const wallet = { mnemonic: "test-only draft", passphrase: "", kind: "bip44" as const, label: "New wallet" };
-beforeEach(() => { vi.resetAllMocks(); mocks.password.mockReturnValue("shared-password"); mocks.envelope.mockReturnValue(null); });
+beforeEach(() => { vi.resetAllMocks(); mocks.password.mockReturnValue("shared-password"); mocks.envelope.mockReturnValue(null); mocks.startup.mockReturnValue("empty"); });
 describe("managed seed saves", () => {
   it("an add refuses missing password without any wallet write", async () => {
     mocks.password.mockReturnValue(null);
@@ -27,8 +27,13 @@ describe("managed seed saves", () => {
     expect(mocks.add).toHaveBeenCalledWith(wallet, "shared-password"); expect(mocks.save).not.toHaveBeenCalled();
   });
   it("initial setup cannot replace an existing envelope", async () => {
-    mocks.envelope.mockReturnValue({ ciphertext: "original" });
+    mocks.startup.mockReturnValue("present");
     await expect(saveManagedSeedWallet(wallet, false, false, "new-password")).rejects.toThrow("already exists");
+    expect(mocks.save).not.toHaveBeenCalled(); expect(mocks.add).not.toHaveBeenCalled();
+  });
+  it("initial setup refuses while any saved wallet record is unreadable, instead of replacing it", async () => {
+    mocks.startup.mockReturnValue("unreadable");
+    await expect(saveManagedSeedWallet(wallet, false, false, "new-password")).rejects.toThrow("can't be read");
     expect(mocks.save).not.toHaveBeenCalled(); expect(mocks.add).not.toHaveBeenCalled();
   });
   it("initial setup without an existing wallet still works", async () => {

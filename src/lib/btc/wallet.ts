@@ -8,6 +8,12 @@ import type { BIP32Interface } from "bip32";
 import { payments, Psbt } from "bitcoinjs-lib";
 import { BTC_NETWORK, BTC_DERIVATION_PATHS, type BtcDerivationKind } from "./network";
 import { opReturnScript } from "@/lib/utxo/op-return";
+import { checkSignedFee, scriptFor, verifyInputs } from "@/lib/utxo/input-check";
+import { assertLiveSigner } from "@/lib/txc/live-signer";
+
+/** Ceilings for one ordinary transaction's fee: absolute, and per vbyte. */
+export const BTC_MAX_FEE_RATE = 1_000;
+export const BTC_MAX_FEE_SATS = 500_000n;
 
 export type AddressKind = BtcDerivationKind;
 
@@ -102,12 +108,21 @@ export function buildAndSignTx(args: {
   memo?: string;
 }): { hex: string; txid: string; feeSats: number; changeSats: number } {
   const { root, kind, inputs, outputs, changeAddress, feeSats, memo } = args;
+  // A stale closure must not sign after the wallet locked or switched.
+  assertLiveSigner(root);
+  // Every coin is checked against its key's script and, for legacy coins, its
+  // raw previous transaction, before anything is built.
+  const prevouts = verifyInputs(inputs, (u) => {
+    const node = root.derivePath(`${BTC_DERIVATION_PATHS[kind]}/${u.change}/${u.index}`);
+    const inputScript = kind === "bip84" ? "p2wpkh" : kind === "bip49" ? "p2sh-p2wpkh" : "p2pkh";
+    return { kind: inputScript, script: scriptFor(inputScript, node.publicKey, BTC_NETWORK) };
+  });
   const totalIn = inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = outputs.reduce((s, o) => s + o.valueSats, 0);
   const changeSats = totalIn - totalOut - feeSats;
   if (changeSats < 0) throw new Error("Insufficient funds for outputs + fee");
 
-  const psbt = new Psbt({ network: BTC_NETWORK });
+  const psbt = new Psbt({ network: BTC_NETWORK, maximumFeeRate: 10_000_000 });
 
   for (const u of inputs) {
     const base: Parameters<typeof psbt.addInput>[0] = { hash: u.txid, index: u.vout };
@@ -142,5 +157,7 @@ export function buildAndSignTx(args: {
 
   psbt.finalizeAllInputs();
   const tx = psbt.extractTransaction();
+  // The fee the signed bytes really pay must be the planned one and under the ceiling.
+  checkSignedFee(tx.toHex(), prevouts, feeSats, { maxFeeSats: BTC_MAX_FEE_SATS, maxRate: BTC_MAX_FEE_RATE });
   return { hex: tx.toHex(), txid: tx.getId(), feeSats, changeSats: Math.max(0, changeSats) };
 }

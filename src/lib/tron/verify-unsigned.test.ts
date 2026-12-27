@@ -77,3 +77,66 @@ describe("Tron unsigned-transaction verification", () => {
     }
   });
 });
+
+// ---- HME-CORE-009: strict protobuf reading ----
+// A tiny encoder so hostile layouts can be built from scratch.
+const varint = (n: bigint): number[] => {
+  const out: number[] = [];
+  let v = n;
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
+    out.push(b);
+  } while (v > 0n);
+  return out;
+};
+const vField = (num: number, n: bigint) => [...varint(BigInt(num << 3)), ...varint(n)];
+const bField = (num: number, bytes: Uint8Array | number[]) => [...varint(BigInt((num << 3) | 2)), ...varint(BigInt(bytes.length)), ...bytes];
+const utf8 = (s: string) => Array.from(new TextEncoder().encode(s));
+const hex = (h: string) => Array.from(Buffer.from(h, "hex"));
+const OWNER = "41" + "11".repeat(20);
+const TO = "41" + "22".repeat(20);
+const ATTACKER = "41" + "33".repeat(20);
+
+function transferTx(transferFields: number[], topExtra: number[] = [], contractExtra: number[] = []) {
+  const anyMsg = [...bField(1, utf8("type.googleapis.com/protocol.TransferContract")), ...bField(2, transferFields)];
+  const contract = [...vField(1, 1n), ...bField(2, anyMsg), ...contractExtra];
+  const top = [...bField(1, [0x25, 0x04]), ...bField(4, hex("9d7c42e368602c87")), ...vField(8, 1_700_000_000_000n), ...bField(11, contract), ...vField(14, 1_699_999_000_000n), ...topExtra];
+  const raw = new Uint8Array(top);
+  return { txID: Buffer.from(sha256(raw)).toString("hex"), raw_data_hex: Buffer.from(raw).toString("hex") };
+}
+const want: ExpectedTronCall = { type: "TransferContract", owner: OWNER, to: TO, amountSun: 5_000_000n };
+const honest = [...bField(1, hex(OWNER)), ...bField(2, hex(TO)), ...vField(3, 5_000_000n)];
+
+describe("strict Tron protobuf reading", () => {
+  it("accepts a well-formed transfer", () => {
+    expect(() => verifyUnsignedTronTx(transferTx(honest), want)).not.toThrow();
+  });
+  it("refuses a duplicated recipient even when the first copy matches (readers keep the last)", () => {
+    const dup = [...honest, ...bField(2, hex(ATTACKER))];
+    blocked(transferTx(dup), want, /repeats field 2/);
+  });
+  it("refuses a duplicated amount, owner, or contract parameter", () => {
+    blocked(transferTx([...honest, ...vField(3, 1n)]), want, /repeats field 3/);
+    blocked(transferTx([...bField(1, hex(ATTACKER)), ...honest]), want, /repeats field 1/);
+    const anyMsg = [...bField(1, utf8("type.googleapis.com/protocol.TransferContract")), ...bField(2, honest)];
+    blocked(transferTx(honest, [], bField(2, anyMsg)), want, /repeats field 2/);
+  });
+  it("refuses fields the message does not define, at every level", () => {
+    blocked(transferTx([...honest, ...vField(7, 1n)]), want, /unexpected field 7/);
+    blocked(transferTx(honest, bField(10, utf8("memo"))), want, /unexpected field 10/);
+    blocked(transferTx(honest, [], bField(4, utf8("TransferContract"))), want, /unexpected field 4/);
+  });
+  it("refuses wrong wire types and short addresses", () => {
+    blocked(transferTx([...bField(1, hex(OWNER)), ...bField(2, hex(TO)), ...bField(3, [1, 2])]), want, /wrong wire type/);
+    blocked(transferTx([...bField(1, hex(OWNER.slice(0, 20))), ...bField(2, hex(TO)), ...vField(3, 5_000_000n)]), want, /length 10/);
+  });
+  it("refuses a second contract and a transaction with no expiration", () => {
+    const anyMsg = [...bField(1, utf8("type.googleapis.com/protocol.TransferContract")), ...bField(2, honest)];
+    blocked(transferTx(honest, bField(11, [...vField(1, 1n), ...bField(2, anyMsg)])), want, /carries 2 contracts/);
+    const top = [...bField(1, [0x25, 0x04]), ...bField(4, hex("9d7c42e368602c87")), ...bField(11, [...vField(1, 1n), ...bField(2, anyMsg)])];
+    const raw = new Uint8Array(top);
+    blocked({ txID: Buffer.from(sha256(raw)).toString("hex"), raw_data_hex: Buffer.from(raw).toString("hex") }, want, /no expiration/);
+  });
+});

@@ -8,6 +8,12 @@ import type { BIP32Interface } from "bip32";
 import { payments, Psbt } from "bitcoinjs-lib";
 import { DOGE_NETWORK, DOGE_DERIVATION_PATHS, type DogeDerivationKind } from "./network";
 import { opReturnScript } from "@/lib/utxo/op-return";
+import { checkSignedFee, scriptFor, verifyInputs } from "@/lib/utxo/input-check";
+import { assertLiveSigner } from "@/lib/txc/live-signer";
+
+/** Ceilings for one ordinary transaction's fee: 50 DOGE absolute, and per vbyte. */
+export const DOGE_MAX_FEE_SATS = 5_000_000_000n;
+export const DOGE_MAX_FEE_RATE = 500_000;
 
 export type AddressKind = DogeDerivationKind;
 
@@ -82,6 +88,12 @@ export function buildAndSignTx(args: {
   memo?: string;
 }): { hex: string; txid: string; feeSats: number; changeSats: number } {
   const { root, kind, inputs, outputs, changeAddress, feeSats, memo } = args;
+  // A stale closure must not sign after the wallet locked or switched.
+  assertLiveSigner(root);
+  const prevouts = verifyInputs(inputs, (u) => {
+    const node = root.derivePath(`${DOGE_DERIVATION_PATHS[kind]}/${u.change}/${u.index}`);
+    return { kind: "p2pkh" as const, script: scriptFor("p2pkh", node.publicKey, DOGE_NETWORK) };
+  });
   const totalIn = inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = outputs.reduce((s, o) => s + o.valueSats, 0);
   const changeSats = totalIn - totalOut - feeSats;
@@ -111,5 +123,6 @@ export function buildAndSignTx(args: {
 
   psbt.finalizeAllInputs();
   const tx = psbt.extractTransaction();
+  checkSignedFee(tx.toHex(), prevouts, feeSats, { maxFeeSats: DOGE_MAX_FEE_SATS, maxRate: DOGE_MAX_FEE_RATE });
   return { hex: tx.toHex(), txid: tx.getId(), feeSats, changeSats: Math.max(0, changeSats) };
 }

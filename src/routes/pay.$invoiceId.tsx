@@ -46,8 +46,11 @@ import {
   getInvoice,
   selectOption,
   type NectarInvoiceRead,
-  type NectarInvoiceSelected,
 } from "@/lib/nectar/api";
+import { assertInvoiceStillPayable, priorCheckout, recordCheckout, validateLockedOption, type LockedPayment } from "@/lib/nectar/validate";
+import { estimateEvmSendCost, sendEvmTransaction, type EvmTxRequest } from "@/lib/chains/evm-send";
+import { assertSessionGeneration, sessionGeneration } from "@/lib/txc/session-cache";
+import { addPendingTx } from "@/lib/pending-tx";
 import { pickBestOption, type BalanceSnapshot, type SupportedAsset } from "@/lib/nectar/selector";
 import { getAllPricesUsd } from "@/lib/chains/prices.functions";
 import { confirmWithBiometric } from "@/lib/native/biometric";
@@ -156,35 +159,66 @@ function PayRoute() {
 
   // -------------------- Lock & broadcast --------------------
   const [error, setError] = useState<string | null>(null);
-  const [locked, setLocked] = useState<NectarInvoiceSelected | null>(null);
-  const [sentTx, setSentTx] = useState<{ chain: EvmChainId; hash: string } | null>(null);
+  const [locked, setLocked] = useState<LockedPayment | null>(null);
+  const [sentTx, setSentTx] = useState<{ chain: EvmChainId; hash: string } | null>(() => {
+    // A payment signed earlier for this invoice is shown, never repeated.
+    const prior = typeof window === "undefined" ? null : priorCheckout(invoiceId);
+    return prior ? { chain: prior.chain as EvmChainId, hash: prior.hash } : null;
+  });
 
   const lockMut = useMutation({
     mutationFn: async () => {
-      if (!pick || !nonce) throw new Error("Nothing to lock in");
-      return selectOption(invoiceId, nonce, pick.option.key);
+      if (!pick || !nonce || !invoice.data) throw new Error("Nothing to lock in");
+      const response = await selectOption(invoiceId, nonce, pick.option.key);
+      // The server's answer is checked against the invoice shown and the
+      // option chosen before it is displayed or paid (HME-CORE-008).
+      return validateLockedOption({ invoiceId, invoice: invoice.data, option: pick.option, locked: response });
     },
     onSuccess: (data) => setLocked(data),
     onError: (e: Error) => setError(e.message),
   });
 
+  /** The exact transaction the locked payment requires, or null. */
+  const request = useMemo((): { chainId: EvmChainId; tx: EvmTxRequest } | null => {
+    if (!locked) return null;
+    const chainId = evmChainIdFromString(locked.chain);
+    if (!chainId) return null;
+    const to = locked.address as Address;
+    if (locked.tokenSymbol) {
+      if (locked.tokenSymbol !== "USDC") return null;
+      const token = USDC_BY_CHAIN[chainId as StableEvmChainId];
+      return { chainId, tx: { to: token.address, data: encodeTransfer(to, tokenAmountToRaw(locked.amount, token.decimals)), value: 0n } };
+    }
+    return { chainId, tx: { to, value: parseEther(locked.amount as `${number}`) } };
+  }, [locked]);
+
+  const feeEstimate = useQuery({
+    queryKey: ["pay-fee", request?.chainId, evmAccount?.address, request?.tx.to, request?.tx.data ?? "", String(request?.tx.value ?? 0n)],
+    enabled: !!request && !!evmAccount,
+    refetchInterval: 20_000,
+    retry: 1,
+    queryFn: () => estimateEvmSendCost(request!.chainId, evmAccount!.address, request!.tx),
+  });
+
   const payMut = useMutation({
     mutationFn: async () => {
-      if (!locked || !pick || !evmAccount) throw new Error("Not ready to pay");
+      if (!locked || !pick || !evmAccount || !nonce) throw new Error("Not ready to pay");
       if (unlocked?.mode === "vault" || unlocked?.mode === "keyonly") throw new Error("Use this wallet's Send screen; checkout cannot sign from this wallet type.");
       const chainId = evmChainIdFromString(locked.chain);
-      if (!chainId) {
+      if (!chainId || !request) {
         throw new Error(
-          `This build can't pay on ${locked.chain}. Use the hosted checkout instead.`,
+          `This build can't pay ${locked.tokenSymbol ?? "the native coin"} on ${locked.chain}. Use the hosted checkout instead.`,
         );
       }
+      const prior = priorCheckout(invoiceId);
+      if (prior) throw new Error("A payment for this invoice was already signed on this device. It is shown above; do not pay twice.");
 
       // Sanity-check the server actually picked an asset we have.
-      const wantsErc20 = !!locked.token_symbol;
-      const cryptoAmount = Number(locked.crypto_amount);
+      const wantsErc20 = !!locked.tokenSymbol;
+      const cryptoAmount = Number(locked.amount);
       const ownPrice = wantsErc20 ? 1 : (prices.data?.prices?.[EVM_CHAINS[chainId].priceSymbol] ?? 0);
-      validateCheckoutAmount(cryptoAmount, locked.fiat_amount, ownPrice, locked.token_symbol);
-      if (!invoice.data || locked.currency !== "USD" || Math.abs(locked.fiat_amount - invoice.data.fiat_amount) > invoice.data.fiat_amount * 0.02) throw new Error("Checkout total changed; read the invoice again.");
+      validateCheckoutAmount(cryptoAmount, locked.fiatAmount, ownPrice, locked.tokenSymbol);
+      if (!invoice.data || locked.currency !== "USD") throw new Error("Checkout total changed; read the invoice again.");
       const expected: SupportedAsset = wantsErc20
         ? { kind: "evm-erc20", chain: chainId, symbol: "USDC" }
         : { kind: "evm-native", chain: chainId, symbol: EVM_CHAINS[chainId].nativeSymbol };
@@ -194,14 +228,21 @@ function PayRoute() {
           ("chain" in b.asset ? b.asset.chain === chainId : true) &&
           b.asset.symbol === expected.symbol,
       );
-      if (!bal || bal.approxUsd + 1e-6 < locked.fiat_amount) {
+      if (!bal || bal.approxUsd + 1e-6 < locked.fiatAmount) {
         throw new Error("Not enough balance on the chain the merchant selected.");
       }
+      const approvedFee = feeEstimate.data?.maxCostWei;
+      if (approvedFee == null) throw new Error("The network fee has not been estimated yet. Wait a moment and try again.");
+      const generation = sessionGeneration();
 
       const ok = await confirmWithBiometric(
-        `Pay ${locked.crypto_amount} ${locked.token_symbol ?? EVM_CHAINS[chainId].nativeSymbol} to ${invoice.data?.merchant.name ?? "merchant"}`,
+        `Pay ${locked.amount} ${locked.tokenSymbol ?? EVM_CHAINS[chainId].nativeSymbol} to ${invoice.data?.merchant.name ?? "merchant"}`,
       );
       if (!ok) throw new Error("Biometric confirmation cancelled");
+      assertSessionGeneration(generation);
+
+      // Fresh read after approval: the invoice must still be the same payable invoice.
+      assertInvoiceStillPayable(locked, await getInvoice(invoiceId, nonce));
 
       const meta = EVM_CHAINS[chainId];
       const walletClient = createWalletClient({
@@ -209,18 +250,29 @@ function PayRoute() {
         chain: meta.viemChain,
         transport: http(`/api/evm/${chainId}`),
       });
-      const to = locked.address as Address;
-
-      let hash: `0x${string}`;
-      if (wantsErc20) {
-        const token = USDC_BY_CHAIN[chainId as StableEvmChainId];
-        const amount = tokenAmountToRaw(String(locked.crypto_amount), token.decimals);
-        const data = encodeTransfer(to, amount);
-        hash = await walletClient.sendTransaction({ to: token.address, data, value: 0n });
-      } else {
-        const value = parseEther(String(locked.crypto_amount) as `${number}`);
-        hash = await walletClient.sendTransaction({ to, value });
-      }
+      const hash = await sendEvmTransaction(
+        chainId,
+        walletClient,
+        request.tx,
+        (prepared) => {
+          assertSessionGeneration(generation);
+          const sender = typeof prepared.account === "string" ? prepared.account : (prepared.account as { address?: string } | undefined)?.address;
+          if (
+            sender?.toLowerCase() !== evmAccount.address.toLowerCase() ||
+            prepared.chainId !== meta.viemChain.id ||
+            prepared.to?.toLowerCase() !== request.tx.to.toLowerCase() ||
+            (prepared.data ?? "0x") !== (request.tx.data ?? "0x") ||
+            (prepared.value ?? 0n) !== (request.tx.value ?? 0n)
+          )
+            throw new Error("The prepared payment differs from the invoice, so nothing was paid.");
+        },
+        (signed) => {
+          // Recorded before broadcast: a lost reply still blocks a second payment.
+          recordCheckout({ invoiceId, chain: chainId, hash: signed, at: Date.now() });
+          addPendingTx({ hash: signed, chain: chainId, from: evmAccount.address, to: locked.address, value: locked.amount, asset: locked.tokenSymbol ?? meta.nativeSymbol, createdAt: Date.now() });
+        },
+        { maxFeeWei: approvedFee },
+      );
       return { chain: chainId, hash };
     },
     onSuccess: (data) => setSentTx(data),
@@ -340,7 +392,12 @@ function PayRoute() {
             <>
               <Row
                 label="Exact amount"
-                value={`${locked.crypto_amount} ${locked.token_symbol ?? EVM_CHAINS[locked.chain as EvmChainId]?.nativeSymbol ?? ""}`.trim()}
+                value={`${locked.amount} ${locked.tokenSymbol ?? EVM_CHAINS[locked.chain as EvmChainId]?.nativeSymbol ?? ""}`.trim()}
+              />
+              <Row
+                label="Network fee"
+                value={feeEstimate.data ? `up to ${formatEth(feeEstimate.data.maxCostWei)} ${EVM_CHAINS[locked.chain as EvmChainId]?.nativeSymbol ?? ""}` : feeEstimate.isError ? "could not be estimated" : "estimating…"}
+                mono={false}
               />
               <div className="flex flex-col gap-1 text-sm">
                 <span className="text-muted-foreground">To</span>
@@ -389,7 +446,7 @@ function PayRoute() {
         <Button
           className="mt-5 w-full"
           size="lg"
-          disabled={payMut.isPending}
+          disabled={payMut.isPending || !feeEstimate.data}
           onClick={() => {
             setError(null);
             payMut.mutate();
@@ -402,7 +459,7 @@ function PayRoute() {
           ) : (
             <>
               <ShieldCheck className="mr-2 h-4 w-4" />
-              Pay {locked.crypto_amount} {locked.token_symbol ?? EVM_CHAINS[locked.chain as EvmChainId]?.nativeSymbol}
+              Pay {locked.amount} {locked.tokenSymbol ?? EVM_CHAINS[locked.chain as EvmChainId]?.nativeSymbol}
             </>
           )}
         </Button>
