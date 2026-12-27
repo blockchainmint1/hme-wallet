@@ -17,7 +17,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       let patch: Record<string, unknown> | null = null;
       const filters: [string, unknown][] = [];
       const result = () => {
-        if (table === "nfc_cards") return { data: { status: "active" } };
+        if (table === "nfc_cards") return { data: { status: "active", enabled: true, pocket_address: from } };
         if (table === "nfc_card_keys") return { data: { enc_key: state.key } };
         if (patch && state.failClaim && "txid" in patch && !("status" in patch))
           return {

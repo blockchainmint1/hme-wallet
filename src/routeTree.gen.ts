@@ -46,6 +46,7 @@ import { Route as LegalTermsRouteImport } from './routes/legal.terms'
 import { Route as PayInvoiceIdRouteImport } from './routes/pay.$invoiceId'
 import { Route as WalletIndexRouteImport } from './routes/wallet.index'
 import { Route as WalletBackupRouteImport } from './routes/wallet.backup'
+import { Route as WalletCardsRouteImport } from './routes/wallet.cards'
 import { Route as WalletContactsRouteImport } from './routes/wallet.contacts'
 import { Route as WalletReceiveRouteImport } from './routes/wallet.receive'
 import { Route as WalletSendRouteImport } from './routes/wallet.send'
@@ -65,6 +66,7 @@ import { Route as ApiTsdLinkRouteImport } from './routes/api/tsd.link'
 import { Route as DesktopCurrencyCurrencyRouteImport } from './routes/desktop.currency.$currency'
 import { Route as WalletBtcReceiveRouteImport } from './routes/wallet.btc.receive'
 import { Route as WalletBtcSendRouteImport } from './routes/wallet.btc.send'
+import { Route as WalletCardsCardIdRouteImport } from './routes/wallet.cards_.$cardId'
 import { Route as WalletDogeReceiveRouteImport } from './routes/wallet.doge.receive'
 import { Route as WalletDogeSendRouteImport } from './routes/wallet.doge.send'
 import { Route as WalletDogeSwapRouteImport } from './routes/wallet.doge.swap'
@@ -276,6 +278,11 @@ const WalletBackupRoute = WalletBackupRouteImport.update({
   path: '/backup',
   getParentRoute: () => WalletRoute,
 } as any)
+const WalletCardsRoute = WalletCardsRouteImport.update({
+  id: '/cards',
+  path: '/cards',
+  getParentRoute: () => WalletRoute,
+} as any)
 const WalletContactsRoute = WalletContactsRouteImport.update({
   id: '/contacts',
   path: '/contacts',
@@ -369,6 +376,11 @@ const WalletBtcReceiveRoute = WalletBtcReceiveRouteImport.update({
 const WalletBtcSendRoute = WalletBtcSendRouteImport.update({
   id: '/btc/send',
   path: '/btc/send',
+  getParentRoute: () => WalletRoute,
+} as any)
+const WalletCardsCardIdRoute = WalletCardsCardIdRouteImport.update({
+  id: '/cards_/$cardId',
+  path: '/cards/$cardId',
   getParentRoute: () => WalletRoute,
 } as any)
 const WalletDogeReceiveRoute = WalletDogeReceiveRouteImport.update({
@@ -534,6 +546,7 @@ export interface FileRoutesByFullPath {
   '/legal/terms': typeof LegalTermsRoute
   '/pay/$invoiceId': typeof PayInvoiceIdRoute
   '/wallet/backup': typeof WalletBackupRoute
+  '/wallet/cards': typeof WalletCardsRoute
   '/wallet/contacts': typeof WalletContactsRoute
   '/wallet/receive': typeof WalletReceiveRoute
   '/wallet/send': typeof WalletSendRoute
@@ -555,6 +568,7 @@ export interface FileRoutesByFullPath {
   '/desktop/currency/$currency': typeof DesktopCurrencyCurrencyRoute
   '/wallet/btc/receive': typeof WalletBtcReceiveRoute
   '/wallet/btc/send': typeof WalletBtcSendRoute
+  '/wallet/cards/$cardId': typeof WalletCardsCardIdRoute
   '/wallet/doge/receive': typeof WalletDogeReceiveRoute
   '/wallet/doge/send': typeof WalletDogeSendRoute
   '/wallet/doge/swap': typeof WalletDogeSwapRoute
@@ -615,6 +629,7 @@ export interface FileRoutesByTo {
   '/legal/terms': typeof LegalTermsRoute
   '/pay/$invoiceId': typeof PayInvoiceIdRoute
   '/wallet/backup': typeof WalletBackupRoute
+  '/wallet/cards': typeof WalletCardsRoute
   '/wallet/contacts': typeof WalletContactsRoute
   '/wallet/receive': typeof WalletReceiveRoute
   '/wallet/send': typeof WalletSendRoute
@@ -636,6 +651,7 @@ export interface FileRoutesByTo {
   '/desktop/currency/$currency': typeof DesktopCurrencyCurrencyRoute
   '/wallet/btc/receive': typeof WalletBtcReceiveRoute
   '/wallet/btc/send': typeof WalletBtcSendRoute
+  '/wallet/cards/$cardId': typeof WalletCardsCardIdRoute
   '/wallet/doge/receive': typeof WalletDogeReceiveRoute
   '/wallet/doge/send': typeof WalletDogeSendRoute
   '/wallet/doge/swap': typeof WalletDogeSwapRoute
@@ -699,6 +715,7 @@ export interface FileRoutesById {
   '/legal/terms': typeof LegalTermsRoute
   '/pay/$invoiceId': typeof PayInvoiceIdRoute
   '/wallet/backup': typeof WalletBackupRoute
+  '/wallet/cards': typeof WalletCardsRoute
   '/wallet/contacts': typeof WalletContactsRoute
   '/wallet/receive': typeof WalletReceiveRoute
   '/wallet/send': typeof WalletSendRoute
@@ -720,6 +737,7 @@ export interface FileRoutesById {
   '/desktop/currency/$currency': typeof DesktopCurrencyCurrencyRoute
   '/wallet/btc/receive': typeof WalletBtcReceiveRoute
   '/wallet/btc/send': typeof WalletBtcSendRoute
+  '/wallet/cards_/$cardId': typeof WalletCardsCardIdRoute
   '/wallet/doge/receive': typeof WalletDogeReceiveRoute
   '/wallet/doge/send': typeof WalletDogeSendRoute
   '/wallet/doge/swap': typeof WalletDogeSwapRoute
@@ -784,6 +802,7 @@ export interface FileRouteTypes {
     | '/legal/terms'
     | '/pay/$invoiceId'
     | '/wallet/backup'
+    | '/wallet/cards'
     | '/wallet/contacts'
     | '/wallet/receive'
     | '/wallet/send'
@@ -805,6 +824,7 @@ export interface FileRouteTypes {
     | '/desktop/currency/$currency'
     | '/wallet/btc/receive'
     | '/wallet/btc/send'
+    | '/wallet/cards/$cardId'
     | '/wallet/doge/receive'
     | '/wallet/doge/send'
     | '/wallet/doge/swap'
@@ -865,6 +885,7 @@ export interface FileRouteTypes {
     | '/legal/terms'
     | '/pay/$invoiceId'
     | '/wallet/backup'
+    | '/wallet/cards'
     | '/wallet/contacts'
     | '/wallet/receive'
     | '/wallet/send'
@@ -886,6 +907,7 @@ export interface FileRouteTypes {
     | '/desktop/currency/$currency'
     | '/wallet/btc/receive'
     | '/wallet/btc/send'
+    | '/wallet/cards/$cardId'
     | '/wallet/doge/receive'
     | '/wallet/doge/send'
     | '/wallet/doge/swap'
@@ -948,6 +970,7 @@ export interface FileRouteTypes {
     | '/legal/terms'
     | '/pay/$invoiceId'
     | '/wallet/backup'
+    | '/wallet/cards'
     | '/wallet/contacts'
     | '/wallet/receive'
     | '/wallet/send'
@@ -969,6 +992,7 @@ export interface FileRouteTypes {
     | '/desktop/currency/$currency'
     | '/wallet/btc/receive'
     | '/wallet/btc/send'
+    | '/wallet/cards_/$cardId'
     | '/wallet/doge/receive'
     | '/wallet/doge/send'
     | '/wallet/doge/swap'
@@ -1286,6 +1310,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WalletBackupRouteImport
       parentRoute: typeof WalletRoute
     }
+    '/wallet/cards': {
+      id: '/wallet/cards'
+      path: '/cards'
+      fullPath: '/wallet/cards'
+      preLoaderRoute: typeof WalletCardsRouteImport
+      parentRoute: typeof WalletRoute
+    }
     '/wallet/contacts': {
       id: '/wallet/contacts'
       path: '/contacts'
@@ -1417,6 +1448,13 @@ declare module '@tanstack/react-router' {
       path: '/btc/send'
       fullPath: '/wallet/btc/send'
       preLoaderRoute: typeof WalletBtcSendRouteImport
+      parentRoute: typeof WalletRoute
+    }
+    '/wallet/cards_/$cardId': {
+      id: '/wallet/cards_/$cardId'
+      path: '/cards/$cardId'
+      fullPath: '/wallet/cards/$cardId'
+      preLoaderRoute: typeof WalletCardsCardIdRouteImport
       parentRoute: typeof WalletRoute
     }
     '/wallet/doge/receive': {
@@ -1666,6 +1704,7 @@ const WalletEvmChainRouteWithChildren = WalletEvmChainRoute._addFileChildren(
 
 interface WalletRouteChildren {
   WalletBackupRoute: typeof WalletBackupRoute
+  WalletCardsRoute: typeof WalletCardsRoute
   WalletContactsRoute: typeof WalletContactsRoute
   WalletReceiveRoute: typeof WalletReceiveRoute
   WalletSendRoute: typeof WalletSendRoute
@@ -1678,6 +1717,7 @@ interface WalletRouteChildren {
   WalletIndexRoute: typeof WalletIndexRoute
   WalletBtcReceiveRoute: typeof WalletBtcReceiveRoute
   WalletBtcSendRoute: typeof WalletBtcSendRoute
+  WalletCardsCardIdRoute: typeof WalletCardsCardIdRoute
   WalletDogeReceiveRoute: typeof WalletDogeReceiveRoute
   WalletDogeSendRoute: typeof WalletDogeSendRoute
   WalletDogeSwapRoute: typeof WalletDogeSwapRoute
@@ -1700,6 +1740,7 @@ interface WalletRouteChildren {
 
 const WalletRouteChildren: WalletRouteChildren = {
   WalletBackupRoute: WalletBackupRoute,
+  WalletCardsRoute: WalletCardsRoute,
   WalletContactsRoute: WalletContactsRoute,
   WalletReceiveRoute: WalletReceiveRoute,
   WalletSendRoute: WalletSendRoute,
@@ -1712,6 +1753,7 @@ const WalletRouteChildren: WalletRouteChildren = {
   WalletIndexRoute: WalletIndexRoute,
   WalletBtcReceiveRoute: WalletBtcReceiveRoute,
   WalletBtcSendRoute: WalletBtcSendRoute,
+  WalletCardsCardIdRoute: WalletCardsCardIdRoute,
   WalletDogeReceiveRoute: WalletDogeReceiveRoute,
   WalletDogeSendRoute: WalletDogeSendRoute,
   WalletDogeSwapRoute: WalletDogeSwapRoute,

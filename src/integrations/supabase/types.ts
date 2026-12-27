@@ -224,6 +224,7 @@ export type Database = {
           approver_chat_ids: number[]
           created_at: string
           daily_usd: number
+          enabled: boolean
           id: string
           label: string
           owner_address: string
@@ -238,6 +239,7 @@ export type Database = {
           status: string
           telegram_code: string | null
           uid_hash: string
+          uid_hint: string | null
           updated_at: string
           wrong_pins: number
         }
@@ -245,6 +247,7 @@ export type Database = {
           approver_chat_ids?: number[]
           created_at?: string
           daily_usd?: number
+          enabled?: boolean
           id?: string
           label?: string
           owner_address: string
@@ -259,6 +262,7 @@ export type Database = {
           status?: string
           telegram_code?: string | null
           uid_hash: string
+          uid_hint?: string | null
           updated_at?: string
           wrong_pins?: number
         }
@@ -266,6 +270,7 @@ export type Database = {
           approver_chat_ids?: number[]
           created_at?: string
           daily_usd?: number
+          enabled?: boolean
           id?: string
           label?: string
           owner_address?: string
@@ -280,8 +285,24 @@ export type Database = {
           status?: string
           telegram_code?: string | null
           uid_hash?: string
+          uid_hint?: string | null
           updated_at?: string
           wrong_pins?: number
+        }
+        Relationships: []
+      }
+      nfc_owner_requests: {
+        Row: {
+          seen_at: string
+          sig_hash: string
+        }
+        Insert: {
+          seen_at?: string
+          sig_hash: string
+        }
+        Update: {
+          seen_at?: string
+          sig_hash?: string
         }
         Relationships: []
       }

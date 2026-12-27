@@ -19,6 +19,7 @@ import {
   ScrollText,
   ArrowLeftRight,
   Smartphone,
+  Nfc,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { ChainsCard } from "@/components/wallet/ChainsCard";
@@ -121,6 +122,24 @@ function SettingsPage() {
           </Card>
         </Link>
 
+        {!keyOnly && unlocked?.mode !== "vault" && (
+          <Link to="/wallet/cards" className="block">
+            <Card className="hover:bg-accent/30 transition-colors">
+              <CardContent className="py-4 flex items-center gap-3">
+                <Nfc className="h-5 w-5 text-muted-foreground shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <div className="text-base font-semibold">NFC Tap to Pay</div>
+                  <div className="text-xs text-muted-foreground">
+                    Tap cards for NectarPay checkouts: link by tapping, set the PIN, limits and
+                    Telegram approvals, load and remove.
+                  </div>
+                </div>
+                <ChevronRight className="h-4 w-4 text-muted-foreground" />
+              </CardContent>
+            </Card>
+          </Link>
+        )}
+
         {keyOnly ? (
           <>
             <SettingsSection
@@ -219,7 +238,7 @@ function SettingsPage() {
                 <div className="flex-1 min-w-0">
                   <div className="text-base font-semibold">Shared wallets</div>
                   <div className="text-xs text-muted-foreground">
-                    Small wallets a trading site or tap card can spend from.
+                    Small wallets a trading site can spend from.
                   </div>
                 </div>
                 <ChevronRight className="h-4 w-4 text-muted-foreground" />

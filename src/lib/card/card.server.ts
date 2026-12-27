@@ -20,6 +20,8 @@ import {
   TxcBroadcastUncertainError,
 } from "@/lib/txc/broadcast-submit";
 import { recheckTxcAttempt } from "@/lib/txc/broadcast-recheck";
+import { isCoinConflict, pocketSpends } from "./pocket-spends.server";
+export { pocketSpends };
 
 export const CARD_MAX_WRONG_PINS = 5;
 export const CARD_APPROVAL_TTL_MS = 15 * 60 * 1000;
@@ -131,6 +133,34 @@ export function verifyOwner(env: OwnerEnvelope, action: string): string {
   return env.owner;
 }
 
+/** How long a used request is remembered: longer than the signature window. */
+const OWNER_REQUEST_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * Every owner request is single-use. Call after verifyOwner: the signature is
+ * recorded, and the same signed request a second time is refused, so a
+ * captured request cannot be replayed inside the 5-minute window. Each
+ * request carries a random tag (`n` in its body), so two honest requests are
+ * never identical.
+ */
+export async function burnEnvelope(env: OwnerEnvelope): Promise<void> {
+  const db = await admin();
+  const sig_hash = createHash("sha256")
+    .update(`${env.owner}|${env.action}|${env.ts}|${env.sig}`)
+    .digest("hex");
+  const { error } = await db.from("nfc_owner_requests").insert({ sig_hash });
+  if (error) {
+    if (error.code === "23505") throw new Error("This request was already used — try again");
+    throw new Error("Couldn't record this request — try again");
+  }
+  // Best-effort tidy-up; a failure here changes nothing.
+  await db
+    .from("nfc_owner_requests")
+    .delete()
+    .lt("seen_at", new Date(Date.now() - OWNER_REQUEST_TTL_MS).toISOString())
+    .then(() => undefined, () => undefined);
+}
+
 /* ------------------------------ chain I/O ------------------------------- */
 
 export function p2pkhFromPriv(priv: Uint8Array): string {
@@ -151,6 +181,27 @@ async function utxos(address: string): Promise<Utxo[]> {
   const r = await fetch(`${MEMPOOL_API}/address/${address}/utxo`);
   if (!r.ok) throw new Error(`utxo lookup ${r.status}`);
   return (await r.json()) as Utxo[];
+}
+
+/**
+ * The pocket's coins as this server knows them now: the explorer's list minus
+ * coins a payment seconds ago already spent, plus the change that payment
+ * made. Raw hex for a remembered coin comes from memory, not the explorer.
+ */
+async function pocketCoins(
+  address: string,
+): Promise<{ list: Utxo[]; hexOf: (txid: string) => Promise<string> }> {
+  const view = pocketSpends.view(address);
+  const gone = new Set(view.exclude);
+  const seen = (await utxos(address)).filter((u) => !gone.has(`${u.txid}:${u.vout}`));
+  const known = view.known.filter(
+    (k) => !seen.some((u) => u.txid === k.txid && u.vout === k.vout),
+  );
+  const hexes = new Map(known.map((k) => [k.txid, k.hex]));
+  return {
+    list: [...seen, ...known.map(({ txid, vout, value }) => ({ txid, vout, value }))],
+    hexOf: async (txid) => hexes.get(txid) ?? txHex(txid),
+  };
 }
 
 async function txHex(txid: string): Promise<string> {
@@ -223,14 +274,14 @@ export async function sendFromPocket(
   const priv = await decryptKey(encKey);
   try {
     const from = p2pkhFromPriv(priv);
-    const list = await utxos(from);
+    const { list, hexOf } = await pocketCoins(from);
     if (list.length === 0) throw new Error("Card pocket has no TXC for the network fee");
     const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
     for (const u of list) {
       psbt.addInput({
         hash: u.txid,
         index: u.vout,
-        nonWitnessUtxo: Buffer.from(await txHex(u.txid), "hex"),
+        nonWitnessUtxo: Buffer.from(await hexOf(u.txid), "hex"),
       });
     }
     const total = list.reduce((s, u) => s + u.value, 0);
@@ -266,7 +317,17 @@ export async function sendFromPocket(
       tx.getId(),
       list.map((u) => `${u.txid}:${u.vout}`),
     );
-    return await broadcast(tx.toHex());
+    const hex = tx.toHex();
+    try {
+      const txid = await broadcast(hex);
+      // Remember what this spent and the change it made, for the next tap.
+      pocketSpends.note(from, hex);
+      return txid;
+    } catch (e) {
+      // The network sees the coins differently: drop our memory of them.
+      if (isCoinConflict(e)) pocketSpends.forget(from);
+      throw e;
+    }
   } finally {
     priv.fill(0);
   }
@@ -418,8 +479,21 @@ export async function executePayment(
       reason: "Sending was not confirmed; do not pay this invoice again.",
     };
   }
-  const { data: card } = await db.from("nfc_cards").select("status").eq("id", p.card_id).single();
-  if (card?.status !== "active") return { status: "declined", reason: "card not active" };
+  const { data: card } = await db
+    .from("nfc_cards")
+    .select("status, enabled, pocket_address")
+    .eq("id", p.card_id)
+    .single();
+  if (card?.status !== "active" || card.enabled === false)
+    return { status: "declined", reason: "card not active" };
+  // One payment at a time per pocket, so two taps never pick the same coin.
+  return pocketSpends.run(card.pocket_address, () => sendPayment(p, db));
+}
+
+async function sendPayment(
+  p: { id: string; card_id: string; pay_to: string; amount_units: number | string },
+  db: Awaited<ReturnType<typeof admin>>,
+): Promise<{ status: string; txid?: string; reason?: string }> {
   const { data: k } = await db
     .from("nfc_card_keys")
     .select("enc_key")

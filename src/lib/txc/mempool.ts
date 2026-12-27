@@ -75,6 +75,31 @@ export function getAddressUtxos(address: string): Promise<MempoolUtxo[]> {
   return getJson<MempoolUtxo[]>(`/address/${address}/utxo`);
 }
 
+export interface TxStatus {
+  confirmed: boolean;
+  block_height?: number;
+  block_time?: number;
+}
+
+/**
+ * Where a transaction stands: confirmed, still in the mempool, or unknown to
+ * the explorer. A 404 is "missing"; any other failure throws, because
+ * "missing" and "couldn't check" must never be confused.
+ */
+export async function getTxStatus(txid: string): Promise<TxStatus | null> {
+  if (!/^[0-9a-fA-F]{64}$/.test(txid)) throw new Error("Invalid TXC transaction ID.");
+  const res = await fetch(`${MEMPOOL_API}/tx/${txid}/status`, {
+    headers: { accept: "application/json" },
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`mempool /tx/${txid}/status: ${res.status} ${res.statusText}`);
+  const j = (await res.json()) as unknown;
+  if (!j || typeof j !== "object" || typeof (j as TxStatus).confirmed !== "boolean")
+    throw new Error("TXC returned an invalid transaction status.");
+  return j as TxStatus;
+}
+
 export function getTxHex(txid: string): Promise<string> {
   return getText(`/tx/${txid}/hex`);
 }

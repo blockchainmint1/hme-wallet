@@ -51,6 +51,11 @@ Recommended flow for the first APK on your device:
 <!-- Network reachability -->
 <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+<!-- NFC tap-to-pay cards (Settings → NFC Tap to Pay reads the card's ID). Optional
+     hardware so phones without NFC can still install; those type or scan the ID. -->
+<uses-permission android:name="android.permission.NFC" />
+<uses-feature android:name="android.hardware.nfc" android:required="false" />
+
 <!-- Nectar tap-to-pay deep links: nectar://... and https://pay.honest.money/... -->
 <!-- Website tap-to-sign-in deep link: payhme://login?id=...&nonce=...&cb=...&msg=...&from=... -->
 <activity ...>

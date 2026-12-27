@@ -7,6 +7,8 @@
  *   - CAMERA + camera hardware feature (QR scanner)
  *   - USE_BIOMETRIC (unlock)
  *   - ACCESS_NETWORK_STATE (reachability)
+ *   - NFC + optional nfc hardware feature (tap-to-pay card reading; phones
+ *     without NFC can still install the app)
  *   - Deep-link intent filters:
  *       nectar://...
  *       payhme://login (tap-to-sign-in from partner sites)
@@ -31,6 +33,8 @@ const permissions = [
   '<uses-feature android:name="android.hardware.camera" android:required="false" />',
   '<uses-permission android:name="android.permission.USE_BIOMETRIC" />',
   '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+  '<uses-permission android:name="android.permission.NFC" />',
+  '<uses-feature android:name="android.hardware.nfc" android:required="false" />',
 ];
 
 for (const line of permissions) {

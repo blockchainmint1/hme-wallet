@@ -7,7 +7,6 @@ import { Input } from "@/components/ui/input";
 import { QrScanButton } from "@/components/wallet/QrScanButton";
 import { DelegateLinkCard } from "@/components/wallet/DelegateLinkCard";
 import { TradingPocketCard } from "@/components/wallet/TradingPocketCard";
-import { TapCardCard } from "@/components/wallet/TapCardCard";
 import { DELEGATE_LINKS_EVENT, listDelegateLinks, peekManifestType } from "@/lib/xpub-link/delegate";
 import { parseLinkInput } from "@/lib/nectar/link";
 import { useFeature } from "@/lib/feature-prefs";
@@ -123,7 +122,13 @@ export function SharedWalletsForm({ desktop = false, add = false }: { desktop?: 
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <TapCardCard />
+          <p className="mb-3 text-sm text-muted-foreground">
+            Tap cards moved to their own page: link a card by holding it to your phone, then set its PIN, limits and
+            Telegram approvals and load it with TSD.
+          </p>
+          <Button asChild size="sm" variant="outline" className="h-11">
+            <Link to="/wallet/cards">Open NFC Tap to Pay</Link>
+          </Button>
         </CardContent>
       </Card>
 

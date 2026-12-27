@@ -91,6 +91,8 @@ export const Route = createFileRoute("/api/public/card/pay")({
           .maybeSingle();
         if (!card || card.status === "killed")
           return json({ status: "declined", reason: "Card not recognised" });
+        if (!card.enabled)
+          return json({ status: "declined", reason: "Card is turned off in the wallet" });
         if (card.status === "locked")
           return json({
             status: "declined",
