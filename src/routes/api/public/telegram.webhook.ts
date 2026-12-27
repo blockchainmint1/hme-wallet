@@ -87,7 +87,7 @@ export const Route = createFileRoute("/api/public/telegram/webhook")({
         const { data: card } = p
           ? await db
               .from("nfc_cards")
-              .select("approver_chat_ids, status")
+              .select("approver_chat_ids, status, enabled")
               .eq("id", p.card_id)
               .single()
           : { data: null };
@@ -112,7 +112,7 @@ export const Route = createFileRoute("/api/public/telegram/webhook")({
               .eq("id", p.id)
               .eq("status", "approval");
             reply = `❌ Declined ${s.fmtUsd(Number(p.usd))} at ${p.merchant}.`;
-          } else if (card?.status !== "active") {
+          } else if (card?.status !== "active" || card.enabled === false) {
             reply = "The card is no longer active.";
           } else {
             const { data: claimed } = await db

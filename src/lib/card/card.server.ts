@@ -20,8 +20,9 @@ import {
   TxcBroadcastUncertainError,
 } from "@/lib/txc/broadcast-submit";
 import { recheckTxcAttempt } from "@/lib/txc/broadcast-recheck";
-import { isCoinConflict, pocketSpends } from "./pocket-spends.server";
-export { pocketSpends };
+import { actualFee, assertSaneFee, verifyPrevout, type VerifiedPrevout } from "@/lib/txc/prevout-check";
+import { isCoinConflict, pocketSpendsLedger, type KnownCoin } from "./pocket-spends.server";
+export { pocketSpendsLedger };
 
 export const CARD_MAX_WRONG_PINS = 5;
 export const CARD_APPROVAL_TTL_MS = 15 * 60 * 1000;
@@ -124,10 +125,28 @@ export function envelopeMessage(action: string, ts: number, body: unknown): stri
   return `hm-card|${action}|${ts}|${JSON.stringify(body)}`;
 }
 
+const NONCE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The request's single-use tag: part of the signed body, so it is covered by
+ * the signature and cannot be chosen after the fact. A request without one is
+ * from a wallet build that predates single-use requests and is refused.
+ */
+export function requestNonce(env: OwnerEnvelope): string {
+  const n = (env.body as { n?: unknown } | null | undefined)?.n;
+  if (typeof n !== "string" || !NONCE_RE.test(n))
+    throw new Error("Update HME Wallet to manage cards — this request is missing its single-use tag");
+  return n;
+}
+
 export function verifyOwner(env: OwnerEnvelope, action: string): string {
   if (env.action !== action) throw new Error("Wrong action");
+  if (!Number.isInteger(env.ts)) throw new Error("Bad request time");
   if (Math.abs(Date.now() / 1000 - env.ts) > 300)
     throw new Error("Request expired — check your phone's clock");
+  if (!env.body || typeof env.body !== "object" || Array.isArray(env.body))
+    throw new Error("Bad request body");
+  requestNonce(env);
   if (!verifyMessage(env.owner, envelopeMessage(action, env.ts, env.body), env.sig))
     throw new Error("Bad wallet signature");
   return env.owner;
@@ -137,18 +156,15 @@ export function verifyOwner(env: OwnerEnvelope, action: string): string {
 const OWNER_REQUEST_TTL_MS = 15 * 60 * 1000;
 
 /**
- * Every owner request is single-use. Call after verifyOwner: the signature is
- * recorded, and the same signed request a second time is refused, so a
- * captured request cannot be replayed inside the 5-minute window. Each
- * request carries a random tag (`n` in its body), so two honest requests are
- * never identical.
+ * Every owner request is single-use. Call after verifyOwner: the (owner,
+ * nonce) pair from the signed body is recorded, and a second request with
+ * the same pair is refused, however its signature text is encoded. Two honest
+ * requests never share a nonce.
  */
 export async function burnEnvelope(env: OwnerEnvelope): Promise<void> {
+  const nonce = requestNonce(env);
   const db = await admin();
-  const sig_hash = createHash("sha256")
-    .update(`${env.owner}|${env.action}|${env.ts}|${env.sig}`)
-    .digest("hex");
-  const { error } = await db.from("nfc_owner_requests").insert({ sig_hash });
+  const { error } = await db.from("nfc_owner_requests").insert({ owner: env.owner, nonce });
   if (error) {
     if (error.code === "23505") throw new Error("This request was already used — try again");
     throw new Error("Couldn't record this request — try again");
@@ -175,31 +191,36 @@ interface Utxo {
   txid: string;
   vout: number;
   value: number;
+  /** False for a coin still in the mempool (explorer) or one this service just made (ledger). */
+  confirmed: boolean;
 }
 
 async function utxos(address: string): Promise<Utxo[]> {
   const r = await fetch(`${MEMPOOL_API}/address/${address}/utxo`);
   if (!r.ok) throw new Error(`utxo lookup ${r.status}`);
-  return (await r.json()) as Utxo[];
+  const list = (await r.json()) as { txid: string; vout: number; value: number; status?: { confirmed?: boolean } }[];
+  if (!Array.isArray(list)) throw new Error("utxo lookup returned bad data");
+  return list.map((u) => ({ txid: u.txid, vout: u.vout, value: u.value, confirmed: u.status?.confirmed === true }));
 }
 
 /**
- * The pocket's coins as this server knows them now: the explorer's list minus
+ * The pocket's coins as this service knows them now: the explorer's list minus
  * coins a payment seconds ago already spent, plus the change that payment
- * made. Raw hex for a remembered coin comes from memory, not the explorer.
+ * made. Raw hex for a remembered coin comes from the record, not the explorer.
  */
 async function pocketCoins(
   address: string,
 ): Promise<{ list: Utxo[]; hexOf: (txid: string) => Promise<string> }> {
-  const view = pocketSpends.view(address);
+  const ledger = await pocketSpendsLedger();
+  const view = await ledger.view(address);
   const gone = new Set(view.exclude);
   const seen = (await utxos(address)).filter((u) => !gone.has(`${u.txid}:${u.vout}`));
-  const known = view.known.filter(
+  const known: KnownCoin[] = view.known.filter(
     (k) => !seen.some((u) => u.txid === k.txid && u.vout === k.vout),
   );
   const hexes = new Map(known.map((k) => [k.txid, k.hex]));
   return {
-    list: [...seen, ...known.map(({ txid, vout, value }) => ({ txid, vout, value }))],
+    list: [...seen, ...known.map(({ txid, vout, value }) => ({ txid, vout, value, confirmed: false }))],
     hexOf: async (txid) => hexes.get(txid) ?? txHex(txid),
   };
 }
@@ -250,54 +271,151 @@ export function decimalToUnits(s: string | number): bigint {
   return BigInt(w ?? "0") * 100_000_000n + BigInt((f + "00000000").slice(0, 8));
 }
 
+/**
+ * The pocket's TSD, available plus reserved, straight from the node. Throws
+ * when the node cannot answer: an unknown balance is never treated as zero,
+ * because a TXC-only sweep of a pocket that still holds TSD would strand it.
+ * An address the node has never seen holds nothing.
+ */
 export async function tsdBalanceUnits(address: string): Promise<bigint> {
   try {
-    const r = await rpc<{ balance: string }>("omni_getbalance", [address, TSD_PROPERTY_ID]);
-    return decimalToUnits(r.balance);
-  } catch {
-    return 0n;
+    const r = await rpc<{ balance: string; reserved?: string }>("omni_getbalance", [address, TSD_PROPERTY_ID]);
+    return decimalToUnits(r.balance) + decimalToUnits(r.reserved ?? "0");
+  } catch (e) {
+    if (/address not found|does not exist|invalid address/i.test((e as Error).message ?? "")) return 0n;
+    throw new Error("Couldn't read the card's TSD balance — try again in a moment");
   }
 }
 
+/** The token layer's verdict on a transaction, once it is in a block. */
+export async function omniVerdict(
+  txid: string,
+): Promise<{ confirmed: boolean; valid: boolean | null; reason?: string; referenceaddress?: string; amount?: string; propertyid?: number }> {
+  const tx = await rpc<{
+    confirmations?: number;
+    valid?: boolean;
+    invalidreason?: string;
+    referenceaddress?: string;
+    amount?: string;
+    propertyid?: number;
+  }>("omni_gettransaction", [txid]);
+  const confirmed = (tx.confirmations ?? 0) > 0;
+  return {
+    confirmed,
+    valid: confirmed && typeof tx.valid === "boolean" ? tx.valid : null,
+    reason: tx.invalidreason,
+    referenceaddress: tx.referenceaddress,
+    amount: tx.amount,
+    propertyid: tx.propertyid,
+  };
+}
+
+/** The most coins one card payment spends; a pocket is loaded as 2–8 coins. */
+export const MAX_PAYMENT_INPUTS = 20;
+export const MAX_SWEEP_INPUTS = 100;
+
+type Prevout = VerifiedPrevout & { confirmed: boolean };
+
+/**
+ * Which coins pay one tap: ideally the one smallest confirmed coin that covers
+ * the reference output and the fee on its own, so the pocket's other coins stay
+ * free for the next tap; otherwise confirmed coins largest first, and only then
+ * change this service made moments ago and the explorer has not confirmed yet.
+ */
+export function selectPaymentCoins(
+  coins: readonly Prevout[],
+  needFor: (inputCount: number) => bigint,
+): Prevout[] | null {
+  const confirmed = coins.filter((c) => c.confirmed).sort((a, b) => Number(a.value - b.value));
+  const single = confirmed.find((c) => c.value >= needFor(1));
+  if (single) return [single];
+  const picked: Prevout[] = [];
+  let total = 0n;
+  const take = (c: Prevout) => {
+    picked.push(c);
+    total += c.value;
+    return total >= needFor(picked.length);
+  };
+  for (const c of [...confirmed].reverse()) if (picked.length < MAX_PAYMENT_INPUTS && take(c)) return picked;
+  const unconfirmed = coins.filter((c) => !c.confirmed).sort((a, b) => Number(b.value - a.value));
+  for (const c of unconfirmed) if (picked.length < MAX_PAYMENT_INPUTS && take(c)) return picked;
+  return null;
+}
+
+export type PocketSendOptions = {
+  /** Send ALL TXC to `to` in one output (used when removing a card). */
+  sweepAll?: boolean;
+  /** The pocket address the key must derive; refused otherwise. */
+  expectFrom?: string;
+  /** Called with the signed transaction before it is submitted; throwing cancels the send. */
+  beforeBroadcast?: (txid: string, inputs: string[], hex: string) => Promise<void>;
+};
+
 /**
  * Pay `units` TSD from the pocket to `to`. TXC change returns to the pocket.
- * With `sweepTo`, ALL TXC also goes to `to` (one output) — used when killing a card.
+ * Every coin is checked against its raw previous transaction, the fee is
+ * recomputed from those verified values after signing, and a token send is
+ * refused unless the node shows the pocket holds the TSD.
  */
 export async function sendFromPocket(
   encKey: string,
   to: string,
   units: bigint,
-  sweepAll = false,
-  beforeBroadcast?: (txid: string, inputs: string[]) => Promise<void>,
+  options: PocketSendOptions | boolean = {},
+  legacyBeforeBroadcast?: (txid: string, inputs: string[]) => Promise<void>,
 ): Promise<string> {
+  const opts: PocketSendOptions =
+    typeof options === "boolean" ? { sweepAll: options, beforeBroadcast: legacyBeforeBroadcast } : options;
   if (/^txc1/i.test(to)) throw new Error("Token payments need a T… address");
   const priv = await decryptKey(encKey);
   try {
     const from = p2pkhFromPriv(priv);
+    if (opts.expectFrom && from !== opts.expectFrom)
+      throw new Error("The card's key does not match its pocket address, so nothing was sent.");
+    const withToken = units > 0n;
+    if (withToken && !opts.sweepAll) {
+      const held = await tsdBalanceUnits(from);
+      if (held < units) throw new Error("Card pocket does not hold enough TSD for this payment");
+    }
+    const pocketScript = payments.p2pkh({ address: from, network: TXC_NETWORK }).output;
+    if (!pocketScript) throw new Error("bad address");
     const { list, hexOf } = await pocketCoins(from);
     if (list.length === 0) throw new Error("Card pocket has no TXC for the network fee");
-    const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
+    const verified: Prevout[] = [];
     for (const u of list) {
-      psbt.addInput({
-        hash: u.txid,
-        index: u.vout,
-        nonWitnessUtxo: Buffer.from(await hexOf(u.txid), "hex"),
-      });
+      const hex = await hexOf(u.txid);
+      verified.push({ ...verifyPrevout(u.txid, u.vout, hex, { script: new Uint8Array(pocketScript), value: u.value }), confirmed: u.confirmed });
     }
-    const total = list.reduce((s, u) => s + u.value, 0);
-    const withToken = units > 0n;
-    const outs = sweepAll ? 1 : 2;
-    const vbytes = 11 + list.length * TXC_P2PKH_INPUT_VB + outs * 34 + (withToken ? 32 : 0);
-    const fee = vbytes * (await feeRate());
-    if (sweepAll) {
-      const value = total - fee;
-      if (value < DUST) throw new Error("Not enough TXC to cover the fee");
-      psbt.addOutput({ address: to, value: BigInt(value) });
+    const rate = await feeRate();
+    const outs = opts.sweepAll ? 1 : 2;
+    const feeFor = (n: number) => BigInt(Math.ceil((11 + n * TXC_P2PKH_INPUT_VB + outs * 34 + (withToken ? 32 : 0)) * rate));
+    let picked: Prevout[];
+    if (opts.sweepAll) {
+      picked = [...verified].sort((a, b) => Number(b.value - a.value)).slice(0, MAX_SWEEP_INPUTS);
     } else {
-      const change = total - DUST - fee;
-      if (change < 0) throw new Error("Card pocket needs a little more TXC for the network fee");
+      const chosen = selectPaymentCoins(verified, (n) => BigInt(DUST) + feeFor(n));
+      if (!chosen) throw new Error("Card pocket needs a little more TXC for the network fee");
+      picked = chosen;
+    }
+    const total = picked.reduce((s, u) => s + u.value, 0n);
+    let fee = feeFor(picked.length);
+    const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
+    const hexByTxid = new Map<string, string>();
+    for (const u of picked) {
+      const hex = await hexOf(u.txid);
+      hexByTxid.set(u.txid, hex);
+      psbt.addInput({ hash: u.txid, index: u.vout, nonWitnessUtxo: Buffer.from(hex, "hex") });
+    }
+    if (opts.sweepAll) {
+      const value = total - fee;
+      if (value < BigInt(DUST)) throw new Error("Not enough TXC to cover the fee");
+      psbt.addOutput({ address: to, value });
+    } else {
+      const change = total - BigInt(DUST) - fee;
+      if (change < 0n) throw new Error("Card pocket needs a little more TXC for the network fee");
       psbt.addOutput({ address: to, value: BigInt(DUST) });
-      if (change >= DUST) psbt.addOutput({ address: from, value: BigInt(change) });
+      if (change >= BigInt(DUST)) psbt.addOutput({ address: from, value: change });
+      else fee += change; // dust change goes to the miners, as the shared builder does
     }
     if (withToken) {
       const script = payments.embed({
@@ -308,24 +426,29 @@ export async function sendFromPocket(
     }
     const pubkey = ecc.pointFromScalar(priv, true);
     if (!pubkey) throw new Error("bad key");
-    for (let i = 0; i < list.length; i++) {
+    for (let i = 0; i < picked.length; i++) {
       psbt.signInput(i, { publicKey: pubkey, sign: (h: Uint8Array) => ecc.sign(h, priv) } as never);
     }
     psbt.finalizeAllInputs();
     const tx = psbt.extractTransaction();
-    await beforeBroadcast?.(
-      tx.getId(),
-      list.map((u) => `${u.txid}:${u.vout}`),
-    );
     const hex = tx.toHex();
+    // The fee the network will take, from verified values, must be the planned one.
+    const real = actualFee(hex, picked);
+    assertSaneFee({ feeSats: real.feeSats, vsize: real.vsize, intendedFeeSats: fee });
+    const inputs = picked.map((u) => `${u.txid}:${u.vout}`);
+    await opts.beforeBroadcast?.(tx.getId(), inputs, hex);
+    const ledger = await pocketSpendsLedger();
     try {
       const txid = await broadcast(hex);
       // Remember what this spent and the change it made, for the next tap.
-      pocketSpends.note(from, hex);
+      await ledger.note(from, hex).catch(() => undefined);
       return txid;
     } catch (e) {
-      // The network sees the coins differently: drop our memory of them.
-      if (isCoinConflict(e)) pocketSpends.forget(from);
+      // The network sees the coins differently: drop our record of them.
+      if (isCoinConflict(e)) await ledger.forget(from).catch(() => undefined);
+      // Not confirmed either way: the transaction may be out there, so its
+      // coins are treated as spent until the record expires.
+      else if (e instanceof TxcBroadcastUncertainError) await ledger.note(from, hex).catch(() => undefined);
       throw e;
     }
   } finally {
@@ -435,65 +558,145 @@ export const fmtUsd = (n: number) => `$${n.toFixed(2)}`;
 
 /* ------------------------------- payments ------------------------------- */
 
+export type PaymentResult = {
+  status: string;
+  txid?: string;
+  reason?: string;
+  /**
+   * How far the money has got. "txc_accepted": the TXC network took the
+   * transaction (the token layer judges it only once it is in a block);
+   * "tsd_settled": the token layer confirmed the TSD moved; "tsd_rejected":
+   * it refused the TSD part although the TXC moved.
+   */
+  settlement?: "txc_accepted" | "tsd_settled" | "tsd_rejected";
+};
+
+/** How long an attempt may go without a saved txid before it is known to have died before submitting. */
+export const ATTEMPT_STALE_MS = 2 * 60 * 1000;
+
+type PaymentRow = {
+  id: string;
+  card_id: string;
+  pay_to: string;
+  amount_units: number | string;
+  status: string;
+  txid: string | null;
+  created_at: string;
+  attempt_at?: string | null;
+  attempt_inputs?: string[] | null;
+  tsd_valid?: boolean | null;
+};
+
+/**
+ * A pending payment with no saved txid was never submitted: the txid is saved
+ * before the submit. Once its attempt is older than the claim window (or it
+ * was never claimed and is older than the window) it is known to have died,
+ * and the row is released so it stops blocking the card. Returns the result
+ * to report, or null when the row is still live.
+ */
+export async function releaseStalePending(
+  p: PaymentRow,
+  db: Awaited<ReturnType<typeof admin>>,
+  now = Date.now(),
+): Promise<PaymentResult | null> {
+  if (p.status !== "pending" || p.txid) return null;
+  const since = p.attempt_at ? Date.parse(p.attempt_at) : Date.parse(p.created_at);
+  if (!(now - since > ATTEMPT_STALE_MS)) return null;
+  const reason = "The payment was not submitted; nothing was sent.";
+  await db
+    .from("nfc_card_payments")
+    .update({ status: "failed", reason, decided_at: new Date(now).toISOString() })
+    .eq("id", p.id)
+    .eq("status", "pending")
+    .is("txid", null);
+  return { status: "failed", reason };
+}
+
 /** Send a payment row that is already claimed as 'pending'. Never throws. */
-export async function executePayment(
-  paymentId: string,
-): Promise<{ status: string; txid?: string; reason?: string }> {
+export async function executePayment(paymentId: string): Promise<PaymentResult> {
   const db = await admin();
   const { data: p } = await db.from("nfc_card_payments").select("*").eq("id", paymentId).single();
   if (!p) return { status: "failed", reason: "payment missing" };
-  if (p.status !== "pending") return { status: "declined", reason: "payment not authorized" };
+  const row = p as unknown as PaymentRow;
+  if (row.status !== "pending") return { status: "declined", reason: "payment not authorized" };
   // An attempted payment is read-only until its exact tx is found. Never sign it twice.
-  if (p.txid) {
+  if (row.txid) {
     try {
-      if (await findBroadcastTx(p.txid)) {
+      if (await findBroadcastTx(row.txid)) {
         await db
           .from("nfc_card_payments")
           .update({ status: "paid", decided_at: new Date().toISOString() })
-          .eq("id", p.id)
+          .eq("id", row.id)
           .eq("status", "pending");
-        return { status: "paid", txid: p.txid };
+        return { status: "paid", txid: row.txid, settlement: "txc_accepted" };
       }
     } catch {
       /* keep the existing spending reservation */
     }
     // Safe exit: release only when the exact tx is absent AND every coin it
-    // used is still unspent (mempool-aware). Any doubt keeps the reservation.
-    const inputs = (p as { attempt_inputs?: string[] | null }).attempt_inputs ?? [];
-    if (
-      inputs.length > 0 &&
-      (await recheckTxcAttempt(p.txid, inputs, Date.parse(p.created_at))) === "not-sent"
-    ) {
+    // used is still unspent (mempool-aware), judged from when the attempt was
+    // made, not from when the invoice was created. Any doubt keeps the reservation.
+    const inputs = row.attempt_inputs ?? [];
+    const attemptedAt = Date.parse(row.attempt_at ?? row.created_at);
+    if (inputs.length > 0 && (await recheckTxcAttempt(row.txid, inputs, attemptedAt)) === "not-sent") {
       const reason = "TXC did not accept this payment; nothing was sent.";
       await db
         .from("nfc_card_payments")
         .update({ status: "failed", reason, decided_at: new Date().toISOString() })
-        .eq("id", p.id)
+        .eq("id", row.id)
         .eq("status", "pending")
-        .eq("txid", p.txid);
-      return { status: "failed", txid: p.txid, reason };
+        .eq("txid", row.txid);
+      return { status: "failed", txid: row.txid, reason };
     }
     return {
       status: "sending",
-      txid: p.txid,
+      txid: row.txid,
       reason: "Sending was not confirmed; do not pay this invoice again.",
     };
   }
   const { data: card } = await db
     .from("nfc_cards")
     .select("status, enabled, pocket_address")
-    .eq("id", p.card_id)
+    .eq("id", row.card_id)
     .single();
-  if (card?.status !== "active" || card.enabled === false)
-    return { status: "declined", reason: "card not active" };
-  // One payment at a time per pocket, so two taps never pick the same coin.
-  return pocketSpends.run(card.pocket_address, () => sendPayment(p, db));
+  if (card?.status !== "active" || card.enabled === false) {
+    const reason = card?.enabled === false ? "Card is turned off in the wallet" : "card not active";
+    await db
+      .from("nfc_card_payments")
+      .update({ status: "declined", reason, decided_at: new Date().toISOString() })
+      .eq("id", row.id)
+      .eq("status", "pending")
+      .is("txid", null);
+    return { status: "declined", reason };
+  }
+  // One payment at a time per pocket in this process; the database claim
+  // below is what holds across processes.
+  const ledger = await pocketSpendsLedger();
+  return ledger.run(card.pocket_address, () => sendPayment(row, card.pocket_address, db));
 }
 
 async function sendPayment(
-  p: { id: string; card_id: string; pay_to: string; amount_units: number | string },
+  p: PaymentRow,
+  pocketAddress: string,
   db: Awaited<ReturnType<typeof admin>>,
-): Promise<{ status: string; txid?: string; reason?: string }> {
+): Promise<PaymentResult> {
+  // The atomic step: the card must still be active and on, and no other
+  // attempt on it may be in flight, at the moment this service commits to signing.
+  const { data: claim, error: claimError } = await db.rpc("card_claim_payment", { p_payment_id: p.id });
+  if (claimError) return { status: "sending", reason: "Could not reserve this payment. Check this invoice before trying again." };
+  if (claim === "card_off") {
+    const reason = "Card is turned off in the wallet";
+    await db
+      .from("nfc_card_payments")
+      .update({ status: "declined", reason, decided_at: new Date().toISOString() })
+      .eq("id", p.id)
+      .eq("status", "pending")
+      .is("txid", null);
+    return { status: "declined", reason };
+  }
+  if (claim === "busy") return { status: "sending", reason: "Another payment on this card is still being sent." };
+  if (claim !== "ok") return { status: "declined", reason: "payment not authorized" };
+
   const { data: k } = await db
     .from("nfc_card_keys")
     .select("enc_key")
@@ -502,27 +705,20 @@ async function sendPayment(
   if (!k) {
     await db
       .from("nfc_card_payments")
-      .update({
-        status: "declined",
-        reason: "card not active",
-        decided_at: new Date().toISOString(),
-      })
+      .update({ status: "declined", reason: "card not active", decided_at: new Date().toISOString() })
       .eq("id", p.id);
     return { status: "declined", reason: "card not active" };
   }
   let attemptedTxid: string | null = null;
   let savingAttempt = false;
   try {
-    const txid = await sendFromPocket(
-      k.enc_key,
-      p.pay_to,
-      BigInt(p.amount_units),
-      false,
-      async (localTxid, inputs) => {
+    const txid = await sendFromPocket(k.enc_key, p.pay_to, BigInt(p.amount_units), {
+      expectFrom: pocketAddress,
+      beforeBroadcast: async (localTxid, inputs) => {
         savingAttempt = true;
         const { data: claimed, error } = await db
           .from("nfc_card_payments")
-          .update({ txid: localTxid, attempt_inputs: inputs })
+          .update({ txid: localTxid, attempt_inputs: inputs, attempt_at: new Date().toISOString() })
           .eq("id", p.id)
           .eq("status", "pending")
           .is("txid", null)
@@ -538,13 +734,13 @@ async function sendPayment(
         attemptedTxid = localTxid;
         savingAttempt = false;
       },
-    );
+    });
     await db
       .from("nfc_card_payments")
       .update({ status: "paid", txid, decided_at: new Date().toISOString() })
       .eq("id", p.id)
       .eq("status", "pending");
-    return { status: "paid", txid };
+    return { status: "paid", txid, settlement: "txc_accepted" };
   } catch (e) {
     if (e instanceof TxcBroadcastRejectedError) {
       // Node refused it and the exact tx is absent: release invoice and daily limit.
@@ -584,6 +780,31 @@ async function sendPayment(
       .eq("status", "pending")
       .is("txid", null);
     return { status: "failed", reason };
+  }
+}
+
+/**
+ * For a paid tap: has the token layer confirmed the TSD moved? Asked of the
+ * node until it answers, then kept on the row. Never changes `status`: the
+ * TXC did move; what this records is whether the TSD did too.
+ */
+export async function settlementOf(
+  p: Pick<PaymentRow, "id" | "status" | "txid" | "tsd_valid">,
+  db: Awaited<ReturnType<typeof admin>>,
+): Promise<PaymentResult["settlement"] | undefined> {
+  if (p.status !== "paid" || !p.txid) return undefined;
+  if (p.tsd_valid === true) return "tsd_settled";
+  if (p.tsd_valid === false) return "tsd_rejected";
+  try {
+    const v = await omniVerdict(p.txid);
+    if (v.valid === null) return "txc_accepted";
+    await db
+      .from("nfc_card_payments")
+      .update({ tsd_valid: v.valid, reason: v.valid ? undefined : `TSD not accepted: ${v.reason ?? "invalid"}`.slice(0, 200) })
+      .eq("id", p.id);
+    return v.valid ? "tsd_settled" : "tsd_rejected";
+  } catch {
+    return "txc_accepted";
   }
 }
 

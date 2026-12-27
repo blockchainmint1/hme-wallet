@@ -39,14 +39,21 @@ export const Route = createFileRoute("/api/public/card/pay")({
         const db = await s.admin();
         const { data: p } = await db
           .from("nfc_card_payments")
-          .select("status, txid, reason, created_at")
+          .select("id, status, txid, reason, created_at, attempt_at, tsd_valid, card_id, pay_to, amount_units")
           .eq("id", id)
           .maybeSingle();
         if (!p) return json({ error: "not found" }, 404);
         if (p.status === "pending" && p.txid) {
           const result = await s.executePayment(id); // exact-tx read only, never signs again
-          return json({ status: result.status, txid: result.txid, reason: result.reason });
+          return json({ status: result.status, txid: result.txid, reason: result.reason, settlement: result.settlement });
         }
+        if (p.status === "pending") {
+          // A claimed attempt that never saved a txid died before submitting; release it.
+          const released = await s.releaseStalePending(p, db);
+          if (released) return json(released);
+        }
+        if (p.status === "paid")
+          return json({ status: "paid", txid: p.txid, reason: p.reason, settlement: await s.settlementOf(p, db) });
         let status =
           p.status === "approval"
             ? "approval_required"
@@ -84,13 +91,14 @@ export const Route = createFileRoute("/api/public/card/pay")({
           return json({ error: "bad request" }, 400);
         }
         const db = await s.admin();
+        // One live card per UID; a removed card's UID may have been linked again.
         const { data: card } = await db
           .from("nfc_cards")
           .select("*")
           .eq("uid_hash", s.uidHash(b.card_uid))
+          .neq("status", "killed")
           .maybeSingle();
-        if (!card || card.status === "killed")
-          return json({ status: "declined", reason: "Card not recognised" });
+        if (!card) return json({ status: "declined", reason: "Card not recognised" });
         if (!card.enabled)
           return json({ status: "declined", reason: "Card is turned off in the wallet" });
         if (card.status === "locked")

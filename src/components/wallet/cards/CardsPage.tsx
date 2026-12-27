@@ -3,7 +3,7 @@
  * app or Android Chrome), by scanning a QR of its ID, or by typing it; then
  * the list of cards, each opening its own page.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ChevronRight, CreditCard, Loader2, Nfc } from "lucide-react";
 import { toast } from "sonner";
@@ -32,19 +32,26 @@ export function CardsPage() {
   const [rules, setRules] = useState(DEFAULT_RULES);
   const [busy, setBusy] = useState(false);
 
+  const reading = useRef<AbortController | null>(null);
   useEffect(() => {
     setNfcOk(nfcReadAvailable());
     setIosBrowser(/iPhone|iPad|iPod/i.test(navigator.userAgent));
+    // Leaving the page cancels a read in progress and stops the scanner.
+    return () => reading.current?.abort();
   }, []);
 
   async function scan() {
+    reading.current?.abort();
+    const ctrl = new AbortController();
+    reading.current = ctrl;
     setScanning(true);
     try {
-      setUid(await readCardId());
+      setUid(await readCardId({ signal: ctrl.signal }));
       toast.success("Card read");
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "NFC not available");
+      if (!ctrl.signal.aborted) toast.error(e instanceof Error ? e.message : "NFC not available");
     } finally {
+      if (reading.current === ctrl) reading.current = null;
       setScanning(false);
     }
   }
@@ -69,26 +76,39 @@ export function CardsPage() {
     const dailyUsd = Math.max(0, Number(rules.dailyUsd) || 0);
     // Fingerprint / Face ID first, while the tap still counts as a gesture.
     if (!(await approveCardAction("Approve linking this card"))) return toast.error(CHANGE_NOT_APPROVED);
-    // Never reuse a pocket whose key the service once held, on this or another device.
-    const index = Math.max(nextPocketIndex(), ...data.usedIndices.map((i) => i + 1), 0);
-    const pocket = cardPocket(seed, index);
     setBusy(true);
     try {
-      await fns.link({
-        data: signEnvelope(seed, "link", {
-          uid: id,
-          label: label.trim() || `Card ${data.cards.length + 1}`,
-          pinRule: "always",
-          pin,
-          pinAboveUsd: 0,
-          perTapUsd,
-          dailyUsd,
-          pocketIndex: index,
-          pocketAddress: pocket.address,
-          pocketKeyHex: pocket.keyHex,
-          returnAddress: returnAddress(seed),
-        }),
-      });
+      // Never reuse a pocket whose key the service once held, on this or
+      // another device: the service checks the number is the owner's next one
+      // and refuses otherwise; then the list is refreshed and tried once more.
+      const attempt = async (used: number[]) => {
+        const index = Math.max(nextPocketIndex(), ...used.map((i) => i + 1), 0);
+        const pocket = cardPocket(seed, index);
+        await fns.link({
+          data: signEnvelope(seed, "link", {
+            uid: id,
+            label: label.trim() || `Card ${data.cards.length + 1}`,
+            pinRule: "always",
+            pin,
+            pinAboveUsd: 0,
+            perTapUsd,
+            dailyUsd,
+            pocketIndex: index,
+            pocketAddress: pocket.address,
+            pocketKeyHex: pocket.keyHex,
+            returnAddress: returnAddress(seed),
+          }),
+        });
+        return index;
+      };
+      let index: number;
+      try {
+        index = await attempt(data.usedIndices);
+      } catch (e) {
+        if (!(e instanceof Error && /try again/.test(e.message))) throw e;
+        const fresh = await fns.list({ data: signEnvelope(seed, "list", {}) });
+        index = await attempt(fresh.usedIndices);
+      }
       bumpPocketIndex(index);
       setUid("");
       setLabel("");

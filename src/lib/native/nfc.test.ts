@@ -11,16 +11,24 @@ const plugin = vi.hoisted(() => ({
   listeners: [] as Array<(e: { tag?: { id?: number[] } }) => void>,
   stopped: 0,
   removed: 0,
+  started: 0,
   startError: null as Error | null,
+  listenError: null as Error | null,
+  /** The listener registration resolves only when the test says so. */
+  slowListener: false,
+  releaseListener: () => {},
 }));
 vi.mock("@capgo/capacitor-nfc", () => ({
   CapacitorNfc: {
     getStatus: async () => ({ status: plugin.status }),
     addListener: async (_name: string, fn: (e: { tag?: { id?: number[] } }) => void) => {
+      if (plugin.listenError) throw plugin.listenError;
+      if (plugin.slowListener) await new Promise<void>((r) => (plugin.releaseListener = r));
       plugin.listeners.push(fn);
       return { remove: async () => void plugin.removed++ };
     },
     startScanning: async () => {
+      plugin.started++;
       if (plugin.startError) throw plugin.startError;
     },
     stopScanning: async () => void plugin.stopped++,
@@ -54,7 +62,10 @@ afterEach(() => {
   plugin.listeners = [];
   plugin.stopped = 0;
   plugin.removed = 0;
+  plugin.started = 0;
   plugin.startError = null;
+  plugin.listenError = null;
+  plugin.slowListener = false;
 });
 
 describe("reading a card ID on the web (Android Chrome)", () => {
@@ -113,5 +124,40 @@ describe("reading a card ID in the Android app", () => {
     plugin.startError = new Error("busy");
     await expect(readCardId(1000)).rejects.toThrow("busy");
     expect(plugin.stopped).toBe(1);
+    expect(plugin.removed).toBe(1);
+  });
+  it("does not start the scanner until the listener is really registered, and never if it cannot be", async () => {
+    platform.native = true;
+    plugin.slowListener = true;
+    const p = readCardId(1000);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(plugin.started).toBe(0);
+    plugin.releaseListener();
+    await vi.waitFor(() => expect(plugin.started).toBe(1));
+    plugin.listeners[0]!({ tag: { id: [1, 2, 3, 4] } });
+    await expect(p).resolves.toBe("01020304");
+    plugin.slowListener = false;
+    plugin.listenError = new Error("no listener");
+    await expect(readCardId(1000)).rejects.toThrow("no listener");
+    expect(plugin.started).toBe(1);
+  });
+  it("leaving the page cancels the read and stops the scanner", async () => {
+    platform.native = true;
+    const ctrl = new AbortController();
+    const p = readCardId({ timeoutMs: 5000, signal: ctrl.signal });
+    await vi.waitFor(() => expect(plugin.started).toBe(1));
+    ctrl.abort();
+    await expect(p).rejects.toThrow("cancelled");
+    expect(plugin.stopped).toBe(1);
+    expect(plugin.removed).toBe(1);
+  });
+  it("on the web, leaving the page cancels the read too", async () => {
+    const { FakeReader, aborted } = fakeWebReader(null);
+    vi.stubGlobal("window", { NDEFReader: FakeReader });
+    const ctrl = new AbortController();
+    const p = readCardId({ timeoutMs: 5000, signal: ctrl.signal });
+    ctrl.abort();
+    await expect(p).rejects.toThrow("cancelled");
+    expect(aborted.length).toBe(1);
   });
 });

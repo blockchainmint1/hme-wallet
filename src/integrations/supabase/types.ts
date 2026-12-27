@@ -166,6 +166,7 @@ export type Database = {
       nfc_card_payments: {
         Row: {
           amount_units: number
+          attempt_at: string | null
           attempt_inputs: string[] | null
           card_id: string
           created_at: string
@@ -176,11 +177,13 @@ export type Database = {
           pay_to: string
           reason: string | null
           status: string
+          tsd_valid: boolean | null
           txid: string | null
           usd: number
         }
         Insert: {
           amount_units: number
+          attempt_at?: string | null
           attempt_inputs?: string[] | null
           card_id: string
           created_at?: string
@@ -191,11 +194,13 @@ export type Database = {
           pay_to: string
           reason?: string | null
           status?: string
+          tsd_valid?: boolean | null
           txid?: string | null
           usd: number
         }
         Update: {
           amount_units?: number
+          attempt_at?: string | null
           attempt_inputs?: string[] | null
           card_id?: string
           created_at?: string
@@ -206,6 +211,7 @@ export type Database = {
           pay_to?: string
           reason?: string | null
           status?: string
+          tsd_valid?: boolean | null
           txid?: string | null
           usd?: number
         }
@@ -293,16 +299,73 @@ export type Database = {
       }
       nfc_owner_requests: {
         Row: {
+          nonce: string
+          owner: string
           seen_at: string
-          sig_hash: string
         }
         Insert: {
+          nonce: string
+          owner: string
           seen_at?: string
-          sig_hash: string
         }
         Update: {
+          nonce?: string
+          owner?: string
           seen_at?: string
-          sig_hash?: string
+        }
+        Relationships: []
+      }
+      nfc_card_sweeps: {
+        Row: {
+          card_id: string
+          created_at: string
+          hex: string
+          pocket_address: string
+          status: string
+          to_address: string
+          tsd_units: number
+          txid: string
+        }
+        Insert: {
+          card_id: string
+          created_at?: string
+          hex: string
+          pocket_address: string
+          status?: string
+          to_address: string
+          tsd_units: number
+          txid: string
+        }
+        Update: {
+          card_id?: string
+          created_at?: string
+          hex?: string
+          pocket_address?: string
+          status?: string
+          to_address?: string
+          tsd_units?: number
+          txid?: string
+        }
+        Relationships: []
+      }
+      nfc_pocket_spends: {
+        Row: {
+          created_at: string
+          hex: string
+          pocket_address: string
+          txid: string
+        }
+        Insert: {
+          created_at?: string
+          hex: string
+          pocket_address: string
+          txid: string
+        }
+        Update: {
+          created_at?: string
+          hex?: string
+          pocket_address?: string
+          txid?: string
         }
         Relationships: []
       }
@@ -313,6 +376,32 @@ export type Database = {
     Functions: {
       card_check_pin: {
         Args: { p_card_id: string; p_hash: string }
+        Returns: string
+      }
+      card_claim_payment: {
+        Args: { p_payment_id: string }
+        Returns: string
+      }
+      card_kill: {
+        Args: { p_card_id: string; p_owner: string }
+        Returns: boolean
+      }
+      card_link: {
+        Args: {
+          p_daily_usd: number
+          p_enc_key: string
+          p_label: string
+          p_owner: string
+          p_per_tap_usd: number
+          p_pin_hash: string
+          p_pin_salt: string
+          p_pocket_account: number
+          p_pocket_address: string
+          p_return_address: string
+          p_telegram_code: string
+          p_uid_hash: string
+          p_uid_hint: string
+        }
         Returns: string
       }
       claim_evm_history_refresh: {

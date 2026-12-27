@@ -6,7 +6,10 @@
  * on Android it uses Web NFC. Everywhere else `nfcReadAvailable()` is false
  * and the cards page falls back to scanning a QR code of the ID or typing it.
  *
- * Only the card's ID is read. Nothing is ever written here.
+ * Only the card's ID is read. Nothing is ever written here. The listener is
+ * registered and awaited before scanning starts, every path stops the
+ * scanner and removes the listener, and the caller's abort signal (leaving
+ * the page) cancels a read in progress.
  */
 import { isNative } from "./platform";
 import { normalizeUid } from "@/lib/card/client";
@@ -30,23 +33,28 @@ export function nfcReadAvailable(): boolean {
   return isNative() || !!webReader();
 }
 
-export async function readCardId(timeoutMs = 30_000): Promise<string> {
-  if (isNative()) return readNative(timeoutMs);
+export type ReadOptions = { timeoutMs?: number; signal?: AbortSignal };
+
+export async function readCardId(options: ReadOptions | number = {}): Promise<string> {
+  const opts = typeof options === "number" ? { timeoutMs: options } : options;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  if (opts.signal?.aborted) throw new Error("Reading cancelled");
+  if (isNative()) return readNative(timeoutMs, opts.signal);
   const Reader = webReader();
   if (!Reader) throw new Error("Card reading isn't available on this device");
   const reader = new Reader();
   const ctrl = new AbortController();
   // Handlers go on before the scan starts, so a reading can never slip past.
   return new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      ctrl.abort();
-      reject(new Error("No card detected"));
-    }, timeoutMs);
     const finish = (fn: () => void) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       ctrl.abort();
       fn();
     };
+    const onAbort = () => finish(() => reject(new Error("Reading cancelled")));
+    const timer = setTimeout(() => finish(() => reject(new Error("No card detected"))), timeoutMs);
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     reader.onreading = (e) => {
       const id = normalizeUid(e.serialNumber ?? "");
       finish(() => (id ? resolve(id) : reject(new Error("Card has no readable ID"))));
@@ -58,30 +66,48 @@ export async function readCardId(timeoutMs = 30_000): Promise<string> {
   });
 }
 
-async function readNative(timeoutMs: number): Promise<string> {
+async function readNative(timeoutMs: number, signal?: AbortSignal): Promise<string> {
   const { CapacitorNfc } = await import("@capgo/capacitor-nfc");
   const { status } = await CapacitorNfc.getStatus();
   if (status === "NO_NFC") throw new Error("This phone has no NFC reader");
   if (status === "NFC_DISABLED")
     throw new Error("Turn on NFC in your phone settings, then try again");
-  return new Promise<string>((resolve, reject) => {
-    let done = false;
-    const handles: { remove: () => Promise<void> }[] = [];
-    const finish = async (fn: () => void) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      await Promise.all(handles.map((h) => h.remove().catch(() => {})));
-      await CapacitorNfc.stopScanning().catch(() => {});
-      fn();
-    };
-    const timer = setTimeout(() => finish(() => reject(new Error("No card detected"))), timeoutMs);
-    CapacitorNfc.addListener("nfcEvent", (e) => {
+  let done = false;
+  let settle: (r: { ok: true; id: string } | { ok: false; error: Error }) => void = () => {};
+  const result = new Promise<{ ok: true; id: string } | { ok: false; error: Error }>((r) => (settle = r));
+  const finish = (r: { ok: true; id: string } | { ok: false; error: Error }) => {
+    if (done) return;
+    done = true;
+    settle(r);
+  };
+  // The listener is in place, and known to be, before the scanner starts:
+  // an early event can never be missed, and a listener that fails to register
+  // means no scan at all.
+  let handle: { remove: () => Promise<void> };
+  try {
+    handle = await CapacitorNfc.addListener("nfcEvent", (e) => {
       const id = normalizeUid(toHex(e.tag?.id ?? []));
-      void finish(() => (id ? resolve(id) : reject(new Error("Card has no readable ID"))));
-    }).then((h) => handles.push(h));
-    CapacitorNfc.startScanning({ invalidateAfterFirstRead: true, iosSessionType: "tag" }).catch(
-      (err) => finish(() => reject(err instanceof Error ? err : new Error("Couldn't start NFC"))),
-    );
-  });
+      finish(id ? { ok: true, id } : { ok: false, error: new Error("Card has no readable ID") });
+    });
+  } catch (err) {
+    throw err instanceof Error ? err : new Error("Couldn't start NFC");
+  }
+  const timer = setTimeout(() => finish({ ok: false, error: new Error("No card detected") }), timeoutMs);
+  const onAbort = () => finish({ ok: false, error: new Error("Reading cancelled") });
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    if (signal?.aborted) onAbort();
+    else
+      await CapacitorNfc.startScanning({ invalidateAfterFirstRead: true, iosSessionType: "tag" }).catch((err) =>
+        finish({ ok: false, error: err instanceof Error ? err : new Error("Couldn't start NFC") }),
+      );
+    const r = await result;
+    if (r.ok) return r.id;
+    throw r.error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    await handle.remove().catch(() => {});
+    await CapacitorNfc.stopScanning().catch(() => {});
+  }
 }

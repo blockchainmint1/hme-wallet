@@ -4,18 +4,22 @@
  * unlocked seed (m/44'/696969'/1107'/0/N); nothing is asked of the card
  * service. Pure given its inputs, so it is tested with a synthetic key.
  *
- * One transfer carries at most MAX_SWEEP_INPUTS coins. The TSD rides on the
- * first transfer (Omni takes the sender from the first input and the
- * recipient from the first non-data output), the remaining coins follow.
+ * Nothing the explorer says about a coin is taken on trust: each coin is
+ * checked against its raw previous transaction (id, output, script, value)
+ * before it is spent, and the fee is recomputed from those verified values
+ * after signing. One transfer carries at most MAX_SWEEP_INPUTS coins. The TSD
+ * rides on the first transfer (Omni takes the sender from the first input and
+ * the recipient from the first non-data output), the remaining coins follow.
  */
 import type { BIP32Interface } from "bip32";
-import { payments, Psbt, Transaction } from "bitcoinjs-lib";
+import { payments, Psbt } from "bitcoinjs-lib";
 import { TXC_NETWORK } from "@/lib/txc/network";
 import { txcVsizeFor } from "@/lib/txc/fees";
 import { DUST_SATS, TXC_MAX_FEE_RATE, txcFeeFloorBumpCap } from "@/lib/txc/wallet";
 import { buildSimpleSendPayload } from "@/lib/txc/tokens";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
 import { signPocketInput } from "@/lib/seeds/pocket";
+import { actualFee, assertSaneFee, hexToBytes, verifyPrevout, type VerifiedPrevout } from "@/lib/txc/prevout-check";
 
 export const MAX_SWEEP_INPUTS = 100;
 
@@ -24,6 +28,10 @@ export type PocketCoin = { txid: string; vout: number; value: number };
 export type BuiltSweep = {
   hex: string;
   txid: string;
+  /** The coins this transfer spends, as txid:vout. */
+  inputs: string[];
+  /** Where it pays. */
+  to: string;
   /** TSD units carried by this transfer (0 when it moves TXC only). */
   tsdUnits: bigint;
   /** What the wallet receives in TXC, in satoshis. */
@@ -35,10 +43,14 @@ export type BuiltSweep = {
 
 export type SweepPlan =
   | { kind: "built"; built: BuiltSweep }
-  /** No TSD, and no TXC worth moving (nothing, or less than its own fee). */
-  | { kind: "empty" }
+  /**
+   * No TSD, and no TXC worth moving. `coins` says how many coins the pocket
+   * has and `totalSats` what they add up to: zero coins is an empty pocket,
+   * coins that cannot pay their own fee are dust the owner must decide about.
+   */
+  | { kind: "empty"; coins: number; totalSats: number }
   /** TSD is in the pocket but there is too little TXC to pay for moving it. */
-  | { kind: "needs-fee" };
+  | { kind: "needs-fee"; coins: number; totalSats: number };
 
 export function buildPocketSweep(args: {
   node: BIP32Interface;
@@ -56,13 +68,29 @@ export function buildPocketSweep(args: {
   const withTsd = tsdUnits > 0n;
   if (withTsd && !/^T/.test(to)) throw new Error("TSD can only be moved to a T… address");
   if (!Number.isFinite(feeRate) || feeRate < 1) throw new Error("Invalid fee rate");
-  const sorted = [...args.coins].sort((a, b) => b.value - a.value);
+  const pocketScript = payments.p2pkh({ address: from, network: TXC_NETWORK }).output;
+  if (!pocketScript) throw new Error("Invalid pocket address");
+
+  // Every coin is checked against its own transaction before anything else.
+  const seen = new Set<string>();
+  const verified: VerifiedPrevout[] = [];
+  for (const c of args.coins) {
+    const key = `${c.txid}:${c.vout}`;
+    if (seen.has(key)) throw new Error("The same coin was listed twice");
+    seen.add(key);
+    const hex = args.txHex[c.txid];
+    if (!hex) throw new Error("Missing transaction data for a pocket coin");
+    verified.push(verifyPrevout(c.txid, c.vout, hex, { script: new Uint8Array(pocketScript), value: c.value }));
+  }
+  const sorted = [...verified].sort((a, b) => Number(b.value - a.value));
   const picked = sorted.slice(0, MAX_SWEEP_INPUTS);
   const remainingInputs = sorted.length - picked.length;
-  if (picked.length === 0) return withTsd ? { kind: "needs-fee" } : { kind: "empty" };
+  const totalSats = Number(sorted.reduce((s, c) => s + c.value, 0n));
+  const none = { coins: sorted.length, totalSats };
+  if (picked.length === 0) return withTsd ? { kind: "needs-fee", ...none } : { kind: "empty", ...none };
 
   const payload = withTsd ? buildSimpleSendPayload(TSD_PROPERTY_ID, tsdUnits) : null;
-  const total = picked.reduce((s, c) => s + c.value, 0);
+  const total = picked.reduce((s, c) => s + c.value, 0n);
   const vsize = txcVsizeFor(
     picked.map(() => "bip44" as const),
     [to],
@@ -71,20 +99,18 @@ export function buildPocketSweep(args: {
   let feeSats = Math.ceil(vsize * feeRate);
 
   const attempt = (fee: number) => {
-    const send = total - fee;
-    if (send < DUST_SATS) return null;
+    const send = total - BigInt(fee);
+    if (send < BigInt(DUST_SATS)) return null;
+    // The explicit rate and fee checks below give the owner a clear reason; the library's own cap stays out of the way.
     const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
-    for (const c of picked) {
-      const hex = args.txHex[c.txid];
-      if (!hex) throw new Error("Missing transaction data for a pocket coin");
-      psbt.addInput({ hash: c.txid, index: c.vout, nonWitnessUtxo: hexToBytes(hex) });
-    }
+    for (const c of picked)
+      psbt.addInput({ hash: c.txid, index: c.vout, nonWitnessUtxo: hexToBytes(args.txHex[c.txid]!) });
     if (payload) {
       const embed = payments.embed({ data: [payload as unknown as Buffer] });
       if (!embed.output) throw new Error("Failed to build the token output");
       psbt.addOutput({ script: embed.output, value: 0n });
     }
-    psbt.addOutput({ address: to, value: BigInt(send) });
+    psbt.addOutput({ address: to, value: send });
     picked.forEach((_, i) => signPocketInput(psbt, i, node));
     psbt.finalizeAllInputs();
     return { tx: psbt.extractTransaction(), send };
@@ -96,7 +122,7 @@ export function buildPocketSweep(args: {
   let bumped = 0;
   for (let round = 0; ; round++) {
     const r = attempt(feeSats);
-    if (!r) return withTsd ? { kind: "needs-fee" } : { kind: "empty" };
+    if (!r) return withTsd ? { kind: "needs-fee", ...none } : { kind: "empty", ...none };
     const real = r.tx.virtualSize();
     if (feeSats / real >= TXC_MAX_FEE_RATE)
       throw new Error("The TXC network fee is unusually high right now, so nothing was sent.");
@@ -105,20 +131,21 @@ export function buildPocketSweep(args: {
       const out = r.tx.outs.find((o) => o.value > 0n);
       if (!out || payments.p2pkh({ output: Buffer.from(out.script), network: TXC_NETWORK }).address !== to)
         throw new Error("The transfer did not pay the wallet address");
-      // Every input must be the pocket's own coin.
-      for (const c of picked) {
-        const prev = hexToBytes(args.txHex[c.txid]!);
-        const script = outputScript(prev, c.vout);
-        if (payments.p2pkh({ output: Buffer.from(script), network: TXC_NETWORK }).address !== from)
-          throw new Error("A coin in this transfer does not belong to the pocket");
-      }
+      if (r.tx.outs.filter((o) => o.value > 0n).length !== 1)
+        throw new Error("The transfer pays more than one address");
+      const hex = r.tx.toHex();
+      // The fee the network takes, from verified coin values, is exactly the planned one.
+      const check = actualFee(hex, picked);
+      assertSaneFee({ feeSats: check.feeSats, vsize: check.vsize, intendedFeeSats: feeSats });
       return {
         kind: "built",
         built: {
-          hex: r.tx.toHex(),
+          hex,
           txid: r.tx.getId(),
+          inputs: picked.map((c) => `${c.txid}:${c.vout}`),
+          to,
           tsdUnits,
-          recipientSats: r.send,
+          recipientSats: Number(r.send),
           feeSats,
           remainingInputs,
         },
@@ -130,17 +157,4 @@ export function buildPocketSweep(args: {
     feeSats += shortfall;
     bumped += shortfall;
   }
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim();
-  if (!/^(?:[0-9a-f]{2})+$/i.test(clean)) throw new Error("Invalid transaction hex");
-  return new Uint8Array(clean.match(/../g)!.map((h) => parseInt(h, 16)));
-}
-
-function outputScript(rawTx: Uint8Array, vout: number): Uint8Array {
-  const tx = Transaction.fromBuffer(Buffer.from(rawTx));
-  const o = tx.outs[vout];
-  if (!o) throw new Error("Pocket coin not found in its transaction");
-  return o.script;
 }

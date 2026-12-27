@@ -2,25 +2,32 @@
  * Everything the cards pages share: the owner's card list, pocket balances,
  * signed server calls, and the dependencies the emptying / removal rules need
  * from this device. Keys never leave the unlocked wallet in memory.
+ *
+ * Nothing about where money goes is taken from the service: each card's
+ * pocket address is re-derived from the seed and compared with the record,
+ * the return address is this wallet's own first receive address, and a card
+ * whose record disagrees is shown as such and cannot be acted on.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
 import { useWallet } from "@/lib/txc/wallet-context";
-import { checkCardUid, killCard, linkCard, listCards, updateCard } from "@/lib/card/card.functions";
+import { cardInFlight, checkCardUid, killCard, linkCard, listCards, updateCard } from "@/lib/card/card.functions";
 import { cardPocket, cardPocketNode, returnAddress, signEnvelope } from "@/lib/card/client";
 import { buildPocketSweep } from "@/lib/card/pocket-sweep";
-import { devicePendingStore, type RemovalDeps } from "@/lib/card/card-removal";
+import { approveCardAction } from "@/lib/card/approval";
+import { devicePendingStore, type PocketCard, type RemovalDeps, type TsdVerdict } from "@/lib/card/card-removal";
 import {
   broadcastTx,
   getAddressStats,
   getAddressUtxos,
   getFeeEstimates,
+  getOutspend,
   getTxHexCached,
   getTxStatus,
 } from "@/lib/txc/mempool";
 import { txcFeeRate } from "@/lib/txc/fees";
-import { getOmniTxValidity, getTxcTokenBalance } from "@/lib/txc/tokens.functions";
+import { getOmniTxDetails, getTxcTokenBalance } from "@/lib/txc/tokens.functions";
 import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
 import { scanAccount } from "@/lib/txc/scan";
@@ -55,6 +62,44 @@ export function verifiedPocketAddress(seed: Uint8Array, card: { pocketIndex: num
   return derived;
 }
 
+/** Why a card's record cannot be acted on from this wallet, or null when it checks out. */
+export function cardMismatch(seed: Uint8Array, card: Pick<CardRow, "pocketIndex" | "pocketAddress" | "returnAddress">): string | null {
+  if (cardPocket(seed, card.pocketIndex).address !== card.pocketAddress)
+    return "Its pocket address is not the one this wallet derives for that pocket number.";
+  if (returnAddress(seed) !== card.returnAddress)
+    return "Its return address is not this wallet's own address.";
+  return null;
+}
+
+/** The card as the removal rules see it: its pocket re-derived here, never copied from the service. */
+export function verifiedPocket(seed: Uint8Array, card: CardRow): PocketCard {
+  const why = cardMismatch(seed, card);
+  if (why) throw new Error(`This card's record does not match your wallet. ${why} Nothing was done.`);
+  return { id: card.id, index: card.pocketIndex, address: card.pocketAddress, enabled: card.enabled && card.status !== "killed" };
+}
+
+/** "12.5" → 1250000000n: decimal TSD as the node prints it. */
+export function tsdDecimalToUnits(s: string): bigint | null {
+  const m = /^(\d+)(?:\.(\d{1,8}))?$/.exec(s.trim());
+  if (!m) return null;
+  return BigInt(m[1]!) * 100_000_000n + BigInt(((m[2] ?? "") + "00000000").slice(0, 8));
+}
+
+/** The token layer's verdict on a confirmed transfer, checked against what this device sent. */
+export function verdictFrom(
+  d: { confirmed: boolean; valid: boolean | null; reason?: string; sendingaddress?: string; referenceaddress?: string; propertyid?: number; amount?: string } | undefined,
+  sent: { from: string; to: string; tsdUnits: bigint },
+): TsdVerdict {
+  if (!d || !d.confirmed || d.valid === null) return { kind: "unknown" };
+  if (d.valid === false) return { kind: "rejected", reason: d.reason };
+  const amount = d.amount ? tsdDecimalToUnits(d.amount) : null;
+  if (d.referenceaddress !== sent.to) return { kind: "mismatch", why: "it pays a different address" };
+  if (d.sendingaddress !== sent.from) return { kind: "mismatch", why: "it was sent from a different address" };
+  if (d.propertyid !== TSD_PROPERTY_ID) return { kind: "mismatch", why: "it moves a different token" };
+  if (amount === null || amount !== sent.tsdUnits) return { kind: "mismatch", why: "it moves a different amount" };
+  return { kind: "settled" };
+}
+
 export function useCards() {
   const { seed, root, unlocked, activeProfileId } = useWallet();
   const list = useServerFn(listCards);
@@ -62,8 +107,9 @@ export function useCards() {
   const update = useServerFn(updateCard);
   const kill = useServerFn(killCard);
   const check = useServerFn(checkCardUid);
+  const inFlight = useServerFn(cardInFlight);
   const tsdBalance = useServerFn(getTxcTokenBalance);
-  const omniValidity = useServerFn(getOmniTxValidity);
+  const omniDetails = useServerFn(getOmniTxDetails);
   const perAddr = useTxcTokenPerAddress();
 
   const [data, setData] = useState<CardList | null>(null);
@@ -72,6 +118,11 @@ export function useCards() {
 
   const seedOk = !!seed && (unlocked?.mode ?? "seed") === "seed";
   const wallet = useMemo(() => (seed && seedOk ? returnAddress(seed) : null), [seed, seedOk]);
+
+  // Which wallet and profile these rules belong to; checked again before anything is signed.
+  const session = root && seedOk ? `${activeProfileId}:${rootFingerprintHex(root)}` : null;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   const refresh = useCallback(async () => {
     if (!seed || !seedOk) return;
@@ -99,6 +150,17 @@ export function useCards() {
     void refresh();
   }, [refresh, activeProfileId]);
 
+  /** Cards whose record does not match this wallet, by id, with the reason. */
+  const mismatches = useMemo(() => {
+    const out: Record<string, string> = {};
+    if (!seed || !seedOk || !data) return out;
+    for (const c of data.cards) {
+      const why = cardMismatch(seed, c);
+      if (why) out[c.id] = why;
+    }
+    return out;
+  }, [seed, seedOk, data]);
+
   /** The main wallet's coins, for loading a card. Shares the Send screen's cache. */
   const account = useQuery({
     queryKey: ["account", unlocked?.kind, root ? rootFingerprintHex(root) : null],
@@ -112,17 +174,20 @@ export function useCards() {
 
   // Everything the emptying and removal rules need from this device.
   const removal = useMemo<RemovalDeps | null>(() => {
-    if (!seed || !wallet || !seedOk) return null;
+    if (!seed || !wallet || !seedOk || !session) return null;
+    const started = session;
     return {
       balance: async (address) => {
         const [txc, tsd] = await Promise.all([
           txcSatsOf(address),
           tsdBalance({ data: { address, propertyId: TSD_PROPERTY_ID } }),
         ]);
-        return { tsdUnits: BigInt(tsd.balance), txcSats: txc.sats, pendingTxs: txc.pendingTxs };
+        // Reserved TSD is still in the pocket: it counts.
+        return { tsdUnits: BigInt(tsd.balance) + BigInt(tsd.reserved ?? "0"), txcSats: txc.sats, pendingTxs: txc.pendingTxs };
       },
+      inFlight: async (cardId) => (await inFlight({ data: signEnvelope(seed, "inflight", { cardId }) })).inFlight,
       build: async (card, reading) => {
-        // The pocket comes from this wallet's own derivation; the server's address must agree.
+        // The pocket comes from this wallet's own derivation; the record must agree.
         const from = verifiedPocketAddress(seed, { pocketIndex: card.index, pocketAddress: card.address });
         const [coins, fees] = await Promise.all([getAddressUtxos(from), getFeeEstimates().catch(() => null)]);
         const txHex: Record<string, string> = {};
@@ -142,23 +207,54 @@ export function useCards() {
           feeRate: txcFeeRate(fees),
         });
       },
+      approve: (reason) => approveCardAction(reason),
       broadcast: (hex) => broadcastTx(hex),
-      status: async (txid, expectTsd) => {
-        const st = await getTxStatus(txid);
+      status: async (t) => {
+        const st = await getTxStatus(t.txid);
         if (!st) return { state: "missing" };
         if (!st.confirmed) return { state: "pending" };
-        if (!expectTsd) return { state: "confirmed" };
-        const v = await omniValidity({ data: { txids: [txid] } }).catch(() => ({}) as Record<string, { valid: boolean }>);
-        return { state: "confirmed", omniValid: v[txid] ? v[txid].valid : null };
+        const tsdUnits = BigInt(t.tsdUnits);
+        if (tsdUnits === 0n) return { state: "confirmed", tsd: { kind: "none" } };
+        let details: Awaited<ReturnType<typeof omniDetails>>;
+        try {
+          details = await omniDetails({ data: { txids: [t.txid] } });
+        } catch {
+          return { state: "confirmed", tsd: { kind: "unknown" } };
+        }
+        const from = cardPocket(seed, t.index).address;
+        return { state: "confirmed", tsd: verdictFrom(details[t.txid], { from, to: t.to, tsdUnits }) };
+      },
+      outspent: async (inputs) => {
+        const out: ("spent" | "unspent")[] = [];
+        for (const key of inputs) {
+          const [txid, vout] = key.split(":");
+          const r = await getOutspend(txid!, Number(vout));
+          out.push(r.spent ? "spent" : "unspent");
+        }
+        return out;
       },
       disable: async (cardId) => {
-        await update({ data: signEnvelope(seed, "update", { cardId, enabled: false }) });
+        const r = await update({ data: signEnvelope(seed, "update", { cardId, enabled: false }) });
+        return { inFlight: r.inFlight ?? 0 };
       },
-      kill: async (cardId, sweep) => kill({ data: signEnvelope(seed, "kill", { cardId, sweep }) }),
+      kill: async (card, sweep) =>
+        kill({
+          data: signEnvelope(seed, "kill", {
+            cardId: card.id,
+            sweep,
+            pocketIndex: card.index,
+            pocketAddress: card.address,
+            returnAddress: wallet,
+          }),
+        }),
+      assertSession: () => {
+        if (sessionRef.current !== started)
+          throw new Error("The wallet changed while this was running. Nothing was sent; open the card again.");
+      },
       store: devicePendingStore(wallet),
       now: () => Date.now(),
     };
-  }, [seed, wallet, seedOk, tsdBalance, omniValidity, update, kill]);
+  }, [seed, wallet, seedOk, session, tsdBalance, omniDetails, inFlight, update, kill]);
 
   return {
     seed: seedOk ? seed : null,
@@ -167,11 +263,12 @@ export function useCards() {
     wallet,
     data,
     balances,
+    mismatches,
     error,
     refresh,
     account,
     removal,
-    fns: { link, update, kill, check },
+    fns: { link, update, kill, check, list },
   };
 }
 

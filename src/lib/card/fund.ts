@@ -11,6 +11,9 @@
 import type { BIP32Interface } from "bip32";
 import type { AccountSnapshot, AccountUtxo } from "@/lib/txc/scan";
 import { buildAndSignTx, DUST_SATS } from "@/lib/txc/wallet";
+import { actualFee, assertSaneFee, verifyPrevout, type VerifiedPrevout } from "@/lib/txc/prevout-check";
+import { address as addressLib } from "bitcoinjs-lib";
+import { TXC_NETWORK } from "@/lib/txc/network";
 import { txcVsizeFor } from "@/lib/txc/fees";
 import { broadcastTx } from "@/lib/txc/mempool";
 import { DERIVATION_PATHS, scriptKindOf, type DerivationKind } from "@/lib/txc/network";
@@ -104,6 +107,26 @@ export function planFunding(args: {
   return { inputs, outputs, opReturnData, changeAddress, feeSats };
 }
 
+/**
+ * The fee a signed funding transaction really pays, from each coin's raw
+ * previous transaction rather than the wallet scan's metadata. Legacy coins
+ * carry that transaction; a segwit coin carries only its script and value,
+ * which the shared builder already uses, so only legacy coins can be fully
+ * verified here and a funding plan is refused if any coin cannot be.
+ */
+export function verifyFundingFee(hex: string, inputs: readonly AccountUtxo[], intendedFeeSats: number): void {
+  const prevouts: VerifiedPrevout[] = inputs.map((u) => {
+    if (!u.nonWitnessUtxoHex)
+      throw new Error("A coin in this transfer cannot be verified against its transaction, so nothing was sent.");
+    return verifyPrevout(u.txid, u.vout, u.nonWitnessUtxoHex, {
+      script: new Uint8Array(addressLib.toOutputScript(u.address, TXC_NETWORK)),
+      value: u.value,
+    });
+  });
+  const real = actualFee(hex, prevouts);
+  assertSaneFee({ feeSats: real.feeSats, vsize: real.vsize, intendedFeeSats });
+}
+
 /** Sign and broadcast a plan. Returns the txid. */
 export async function sendFunding(
   plan: FundPlan,
@@ -121,6 +144,8 @@ export async function sendFunding(
     feeSats: plan.feeSats,
     opReturnData: plan.opReturnData,
   });
+  // The shared builder may add dust change to the fee; what it reports is what must be paid, and no more.
+  verifyFundingFee(built.hex, plan.inputs, built.feeSats);
   const txid = await broadcastTx(built.hex);
   reserveOutpoints(plan.inputs.map((u) => ({ txid: u.txid, vout: u.vout })));
   return { txid, feeSats: built.feeSats };

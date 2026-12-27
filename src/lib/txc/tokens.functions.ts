@@ -257,6 +257,62 @@ export const getTxcTokenHistory = createServerFn({ method: "POST" })
  * and a purely client-side OP_RETURN decode can't tell the difference. This
  * asks the node for the verdict so the UI can show it.
  */
+/**
+ * What the token layer says about transactions, strictly: `valid` is a
+ * verdict only once the transaction is in a block and the node states one;
+ * before that it is null. The recipient, property and amount are returned so
+ * the caller can check they are what it sent. Unknown transactions are
+ * omitted. Used by the cards page before it ever calls a transfer settled.
+ */
+export const getOmniTxDetails = createServerFn({ method: "POST" })
+  .inputValidator((raw: unknown) =>
+    z
+      .object({ txids: z.array(z.string().regex(/^[0-9a-fA-F]{64}$/)).min(1).max(50) })
+      .parse(raw),
+  )
+  .handler(async ({ data }) => {
+    const out: Record<
+      string,
+      {
+        confirmed: boolean;
+        valid: boolean | null;
+        reason?: string;
+        sendingaddress?: string;
+        referenceaddress?: string;
+        propertyid?: number;
+        amount?: string;
+      }
+    > = {};
+    await Promise.all(
+      data.txids.map(async (txid) => {
+        try {
+          const tx = await rpc<{
+            confirmations?: number;
+            valid?: boolean;
+            invalidreason?: string;
+            sendingaddress?: string;
+            referenceaddress?: string;
+            propertyid?: number;
+            amount?: string;
+          }>("omni_gettransaction", [txid]);
+          const confirmed = (tx.confirmations ?? 0) > 0;
+          out[txid] = {
+            confirmed,
+            valid: confirmed && typeof tx.valid === "boolean" ? tx.valid : null,
+            reason: tx.invalidreason,
+            sendingaddress: tx.sendingaddress,
+            referenceaddress: tx.referenceaddress,
+            propertyid: tx.propertyid,
+            amount: tx.amount,
+          };
+        } catch {
+          // Not indexed yet / unknown → say nothing.
+        }
+      }),
+    );
+    return out;
+  });
+
 export const getOmniTxValidity = createServerFn({ method: "POST" })
   .inputValidator((raw: unknown) =>
     z

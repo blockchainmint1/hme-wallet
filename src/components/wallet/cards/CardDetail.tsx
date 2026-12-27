@@ -17,6 +17,7 @@ import { QrCode } from "@/components/wallet/QrCode";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cardPocketPath, signEnvelope } from "@/lib/card/client";
 import { approveCardAction, CHANGE_NOT_APPROVED, PAYMENT_NOT_APPROVED } from "@/lib/card/approval";
+import { AlertTriangle } from "lucide-react";
 import { planFunding, sendFunding } from "@/lib/card/fund";
 import { cardProgrammingAvailable, cardRoutingUrl, programCardRouting } from "@/lib/native/nfc-routing";
 import {
@@ -40,25 +41,35 @@ import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
 import { friendlyBroadcastError } from "@/lib/broadcast-error";
 import { LimitsEditor } from "./LimitsEditor";
-import { useCards, verifiedPocketAddress, type CardRow } from "./use-cards";
+import { useCards, verifiedPocket, verifiedPocketAddress, type CardRow } from "./use-cards";
 
 /** Enough TXC to pay for moving stuck TSD at any fee level; the unused part comes back with it. */
 const FEE_TOP_UP_TXC = "0.01";
 
-const pocketOf = (c: CardRow): PocketCard => ({
-  id: c.id,
-  index: c.pocketIndex,
-  address: c.pocketAddress,
-  enabled: c.enabled && c.status !== "killed",
-});
+/**
+ * One card action at a time across every tab and window of this wallet on
+ * this device, so two pages can never sign for the same pocket at once.
+ * Browsers without Web Locks (none that run this app) simply run it.
+ */
+async function exclusively<T>(key: string, fn: () => Promise<T>): Promise<T | "busy"> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks) return fn();
+  return locks.request(key, { ifAvailable: true }, async (lock) => (lock ? fn() : "busy"));
+}
 
 export function CardDetail({ cardId }: { cardId: string }) {
   const api = useCards();
-  const { seed, root, unlocked, data, balances, refresh, removal, fns, account } = api;
+  const { seed, root, unlocked, data, balances, mismatches, refresh, removal, fns, account } = api;
   const qc = useQueryClient();
   const perAddr = useTxcTokenPerAddress();
   const card = data?.cards.find((c) => c.id === cardId) ?? null;
   const bal = card ? balances[card.pocketAddress] : undefined;
+  const mismatch = card ? (mismatches[card.id] ?? null) : null;
+  /** The card as the rules see it: pocket re-derived from the seed. Throws on a mismatch. */
+  const pocketOf = (c: CardRow): PocketCard => {
+    if (!seed) throw new Error("Wallet locked");
+    return verifiedPocket(seed, c);
+  };
 
   const [flow, setFlow] = useState<Outcome>({ kind: "idle" });
   const [working, setWorking] = useState(false);
@@ -90,7 +101,11 @@ export function CardDetail({ cardId }: { cardId: string }) {
       workingRef.current = true;
       setWorking(true);
       try {
-        const out = await run(removal, pocketOf(card));
+        const out = await exclusively(`hme:card:${card.id}`, () => run(removal, pocketOf(card)));
+        if (out === "busy") {
+          toast("Another window is working on this card. Try again in a moment.");
+          return null;
+        }
         setFlow(out);
         return out;
       } catch (e) {
@@ -101,16 +116,18 @@ export function CardDetail({ cardId }: { cardId: string }) {
         setWorking(false);
       }
     },
-    [removal, card],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [removal, card, seed],
   );
 
   // Account for any transfer this device has on record for this card: on
   // load and every 30 s while one is outstanding. Never sends funds.
   const settle = useCallback(async () => {
     if (!removal || !card || workingRef.current) return;
-    if (!removal.store.tracked().includes(card.id)) return;
     try {
-      const out = await reconcile(removal, pocketOf(card));
+      if (!removal.store.tracked().includes(card.id)) return;
+      const out = await exclusively(`hme:card:${card.id}`, () => reconcile(removal, pocketOf(card)));
+      if (out === "busy") return;
       setFlow(out);
       if (out.kind === "removed") {
         toast.success(removedText(card.label, out, true));
@@ -204,16 +221,18 @@ export function CardDetail({ cardId }: { cardId: string }) {
   function announce(out: Outcome | null) {
     if (!out || !card) return;
     if (out.kind === "sent") toast.success(`${received(out.transfer)} sent to your wallet. Waiting for the network to confirm.`);
+    else if (out.kind === "not-approved") toast.error(PAYMENT_NOT_APPROVED);
     else if (out.kind === "nothing") toast("Nothing in this pocket to move");
+    else if (out.kind === "remove-uncertain") toast.error(out.note ?? "The card could not be removed yet.");
     else if (out.kind === "removed") {
       toast.success(removedText(card.label, out));
       setGone(true);
-    } else if (out.kind === "busy") toast("This pocket has a transaction still confirming. Try again in a few minutes.");
+    } else if (out.kind === "busy") toast(out.why ?? "This pocket has a transaction still confirming. Try again in a few minutes.");
     else if (out.kind === "unknown") toast.error(out.why);
   }
 
+  // The fresh owner check happens inside the rules, right before this device signs.
   async function withdraw() {
-    if (!(await approveCardAction("Approve moving this card's funds back"))) return toast.error(PAYMENT_NOT_APPROVED);
     announce(await act(moveBack, "Couldn't move funds"));
   }
 
@@ -260,7 +279,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
         : `${formatTokenAmount(bal.tsdUnits, true)} TSD and ${formatTxc(bal.txcSats)} TXC`;
     if (
       !window.confirm(
-        `Remove "${card.label}" now, before its funds are confirmed home?\n\nIts pocket currently shows ${holds}.\nPocket: ${cardPocketPath(card.pocketIndex)}\n${card.pocketAddress}\n\nThe card service will send what it can still find there to your wallet before it deletes the card's key. Anything it can't move stays yours at that pocket path.`,
+        `Remove "${card.label}" now, before its funds are confirmed home?\n\nIts pocket currently shows ${holds}.\nPocket: ${cardPocketPath(card.pocketIndex)}\n${card.pocketAddress}\n\nThe card service will send what it can still find there to your wallet before it deletes the card's key. If it cannot read the pocket's TSD it will refuse rather than guess. Anything it can't move stays yours at that pocket path, which this wallet can always derive.`,
       )
     )
       return;
@@ -269,6 +288,8 @@ export function CardDetail({ cardId }: { cardId: string }) {
       toast.success(removedText(card.label, out));
       setGone(true);
     } else if (out?.kind === "remove-failed") toast.error(out.why);
+    else if (out?.kind === "remove-uncertain") toast.error(out.note ?? "The card could not be removed yet.");
+    else if (out?.kind === "not-approved") toast.error(CHANGE_NOT_APPROVED);
     await refresh();
   }
 
@@ -277,7 +298,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
     if (!(await approveCardAction("Approve programming this card"))) return toast.error(CHANGE_NOT_APPROVED);
     if (
       !window.confirm(
-        `Replace all web addresses and other stored contents on “${card.label}” with its HME Wallet address? Use only this card throughout. No money or keys will be written.`,
+        `Replace all web addresses and other stored contents on “${card.label}” with its HME Wallet address?\n\nKeep only this card against the phone the whole time: the phone writes to whichever tag is in range, and a write to the wrong tag cannot be undone. No money or keys are written.`,
       )
     )
       return;
@@ -288,7 +309,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
         async (uid) => (await fns.check({ data: signEnvelope(seed, "check", { cardId: card.id, uid }) })).matches,
         (stage) =>
           setProgramStage(
-            stage === "read" ? "Hold this card to your phone…" : stage === "write" ? "Keep the same card against your phone…" : "Lift the card, then tap again to verify…",
+            stage === "read" ? "Hold this card to your phone…" : stage === "write" ? "Writing — keep the same card against your phone…" : "Lift the card, then tap the same card again to verify…",
           ),
       );
       setProgrammed(true);
@@ -322,9 +343,18 @@ export function CardDetail({ cardId }: { cardId: string }) {
       </main>
     );
 
-  const removing = !!removal?.store.removing(card.id);
-  const pending = removal?.store.get(card.id) ?? null;
+  let removing = false;
+  let pending: ReturnType<NonNullable<typeof removal>["store"]["get"]> = null;
+  let storeProblem: string | null = null;
+  try {
+    removing = !!removal?.store.removing(card.id);
+    pending = removal?.store.get(card.id) ?? null;
+  } catch (e) {
+    storeProblem = e instanceof Error ? e.message : "This device's card records can't be read";
+  }
   const locked = card.status === "locked";
+  const blocked = !!mismatch || !!storeProblem;
+  const verifiedAddress = mismatch ? null : card.pocketAddress;
 
   return (
     <main className="mx-auto max-w-xl space-y-4 px-4 py-8">
@@ -350,6 +380,21 @@ export function CardDetail({ cardId }: { cardId: string }) {
               />
             </div>
           </div>
+          {mismatch && (
+            <div role="alert" className="flex gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-xs">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+              <p>
+                This card's record does not match this wallet. {mismatch} You can turn the card off, but nothing can be
+                loaded, moved or removed from here.
+              </p>
+            </div>
+          )}
+          {storeProblem && (
+            <div role="alert" className="flex gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-xs">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+              <p>{storeProblem}</p>
+            </div>
+          )}
           <div className="flex gap-8">
             <div>
               <p className="text-3xl font-bold tabular-nums">{bal?.tsdUnits == null ? "—" : formatTokenAmount(bal.tsdUnits, true)}</p>
@@ -361,13 +406,13 @@ export function CardDetail({ cardId }: { cardId: string }) {
             </div>
           </div>
           <div className="grid grid-cols-3 gap-2">
-            <Button size="sm" variant={fundOpen ? "outline" : "default"} className="h-11" aria-expanded={fundOpen} onClick={() => setFundOpen(!fundOpen)}>
+            <Button size="sm" variant={fundOpen ? "outline" : "default"} className="h-11" aria-expanded={fundOpen} disabled={blocked} onClick={() => setFundOpen(!fundOpen)}>
               {fundOpen ? "Close" : "Load"}
             </Button>
-            <Button size="sm" variant="outline" className="h-11" disabled={working} onClick={withdraw}>
+            <Button size="sm" variant="outline" className="h-11" disabled={working || blocked} onClick={withdraw}>
               Move back
             </Button>
-            <Button size="sm" variant="destructive" className="h-11" disabled={working} onClick={removeCard}>
+            <Button size="sm" variant="destructive" className="h-11" disabled={working || blocked} onClick={removeCard}>
               Lost / Remove
             </Button>
           </div>
@@ -398,8 +443,8 @@ export function CardDetail({ cardId }: { cardId: string }) {
               <details className="border-t border-border pt-2 text-center">
                 <summary className="cursor-pointer text-xs text-muted-foreground">Or send from another wallet</summary>
                 <div className="space-y-2 pt-3">
-                  <QrCode value={card.pocketAddress} size={160} copyValue={card.pocketAddress} />
-                  <p className="break-all font-mono text-xs">{card.pocketAddress}</p>
+                  {verifiedAddress && <QrCode value={verifiedAddress} size={160} copyValue={verifiedAddress} />}
+                  <p className="break-all font-mono text-xs">{verifiedAddress}</p>
                   <p className="text-xs text-muted-foreground">Send TSD plus a little TXC for fees. {cardPocketPath(card.pocketIndex)}</p>
                 </div>
               </details>
@@ -549,7 +594,16 @@ export function CardDetail({ cardId }: { cardId: string }) {
                     {p.merchant || "NectarPay"} · {new Date(p.created_at).toLocaleString()}
                   </span>
                   <span className="shrink-0 font-mono">
-                    ${p.usd.toFixed(2)} {p.status === "approval" ? "waiting" : p.status}
+                    ${p.usd.toFixed(2)}{" "}
+                    {p.status === "approval"
+                      ? "waiting"
+                      : p.status === "paid"
+                        ? p.settlement === "tsd_settled"
+                          ? "paid"
+                          : p.settlement === "tsd_rejected"
+                            ? "TSD refused"
+                            : "paid, TSD settling"
+                        : p.status}
                   </span>
                 </li>
               ))}
@@ -591,9 +645,9 @@ function FlowPanel({
   onKeep: () => void;
   onRemoveAnyway: () => void;
 }) {
-  if (out.kind === "idle" || out.kind === "nothing" || out.kind === "done" || out.kind === "removed") return null;
+  if (out.kind === "idle" || out.kind === "nothing" || out.kind === "done" || out.kind === "removed" || out.kind === "not-approved") return null;
   const t = "transfer" in out ? out.transfer : undefined;
-  let text: string;
+  let text = "";
   let action: { label: string; run: () => void } | null = null;
   switch (out.kind) {
     case "sent":
@@ -602,15 +656,27 @@ function FlowPanel({
       action = { label: "Check now", run: onCheck };
       break;
     case "busy":
-      text = "A transaction for this pocket is still confirming.";
+      text = out.why ?? "A transaction for this pocket is still confirming.";
       action = pending || removing ? { label: "Check now", run: onCheck } : { label: "Try again", run: onCarryOn };
+      break;
+    case "tsd-unverified":
+      text = `The TXC network confirmed the transfer. Waiting for the token layer to confirm the ${received(out.transfer).split(" and ")[0]} arrived.`;
+      action = { label: "Check again", run: onCheck };
+      break;
+    case "dust":
+      text = `${out.txc.toFixed(8)} TXC is left in this pocket: too little to pay for its own transfer, so it stays. ${removing ? "Keep the card, or remove it anyway and leave this amount at the pocket path." : ""}`;
+      action = { label: "Check again", run: onCheck };
+      break;
+    case "remove-uncertain":
+      text = out.note ?? "The card service submitted a sweep it could not confirm. The card stays until it is.";
+      action = { label: "Check again", run: onCheck };
       break;
     case "unknown":
       text = `${out.why.replace(/[.\s]+$/, "")}. The card stays here until this can be confirmed.`;
       action = pending || removing ? { label: "Check again", run: onCheck } : { label: "Try again", run: onCarryOn };
       break;
     case "not-found":
-      text = "The network has no record of this transfer after 20 minutes, so the funds should still be in the pocket.";
+      text = "The network has no record of this transfer after 20 minutes and its coins are unspent, so the funds are still in the pocket.";
       action = { label: "Send again", run: onCarryOn };
       break;
     case "holding":
@@ -630,7 +696,7 @@ function FlowPanel({
       action = { label: `Add ${FEE_TOP_UP_TXC} TXC for the fee`, run: onAddFee };
       break;
     case "remove-failed":
-      text = `The funds are home, but the card couldn't be removed: ${out.why}`;
+      text = `The card couldn't be removed: ${out.why}`;
       action = { label: "Try again", run: onCheck };
       break;
   }

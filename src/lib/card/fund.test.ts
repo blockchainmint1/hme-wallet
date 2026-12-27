@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { AccountSnapshot, AccountUtxo } from "@/lib/txc/scan";
 import { DUST_SATS } from "@/lib/txc/wallet";
-import { fundOutputs, planFunding } from "./fund";
+import { fundOutputs, planFunding, verifyFundingFee } from "./fund";
+import { payments, Psbt, Transaction } from "bitcoinjs-lib";
+import * as ecc from "@bitcoinerlab/secp256k1";
+import { TXC_NETWORK } from "@/lib/txc/network";
+import { rootFromSeed } from "@/lib/txc/wallet";
 
 const POCKET = "TKh8nXKf5fThMpukgcp9Ujk2SDpP8dMx9q";
 const HOLDER = "TXYS4a6Xr9n3GjMkBmcGLDo6V2DTDBx3Lb";
@@ -87,5 +91,32 @@ describe("choosing the wallet's coins", () => {
     expect(() =>
       planFunding({ snapshot: snapshot([coin(OTHER, 1_000_000, 1)]), walletKind: "bip44", perAddr: null, pocket: POCKET, tsdUnits: 0n, txcSats: 1_000_000, feeRate: 1 }),
     ).toThrow("Not enough TXC");
+  });
+});
+
+describe("the fee a signed funding transaction really pays", () => {
+  const root = rootFromSeed(new Uint8Array(32).fill(8));
+  const key = root.derive(0);
+  const addr = payments.p2pkh({ pubkey: key.publicKey, network: TXC_NETWORK }).address!;
+  const pocket = payments.p2pkh({ pubkey: root.derive(2).publicKey, network: TXC_NETWORK }).address!;
+  const prev = new Transaction();
+  prev.addInput(new Uint8Array(32).fill(1), 0);
+  prev.addOutput(payments.p2pkh({ address: addr, network: TXC_NETWORK }).output!, 200_000n);
+  const input: AccountUtxo = { txid: prev.getId(), vout: 0, value: 200_000, address: addr, change: 0, index: 0, kind: "bip44", nonWitnessUtxoHex: prev.toHex() };
+  const sign = (out: number) => {
+    const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
+    psbt.addInput({ hash: prev.getId(), index: 0, nonWitnessUtxo: Buffer.from(prev.toHex(), "hex") });
+    psbt.addOutput({ address: pocket, value: BigInt(out) });
+    psbt.signInput(0, { publicKey: key.publicKey, sign: (h: Uint8Array) => ecc.sign(h, key.privateKey!) } as never);
+    psbt.finalizeAllInputs();
+    return psbt.extractTransaction().toHex();
+  };
+  it("passes when it is the planned fee", () => {
+    expect(() => verifyFundingFee(sign(199_000), [input], 1_000)).not.toThrow();
+  });
+  it("refuses a fee that is not the planned one, or a coin whose metadata understates its value", () => {
+    expect(() => verifyFundingFee(sign(198_000), [input], 1_000)).toThrow("not the fee that was planned");
+    expect(() => verifyFundingFee(sign(199_000), [{ ...input, value: 150_000 }], 1_000)).toThrow("value does not match");
+    expect(() => verifyFundingFee(sign(199_000), [{ ...input, nonWitnessUtxoHex: undefined }], 1_000)).toThrow("cannot be verified");
   });
 });

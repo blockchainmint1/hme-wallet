@@ -10,14 +10,35 @@ const state = vi.hoisted(() => ({
   claimCode: "" as string,
   reject: false,
   unspent: false,
+  /** What card_claim_payment answers. */
+  claim: "ok" as string,
+  claims: 0,
+  spends: [] as Record<string, unknown>[],
+  card: { status: "active", enabled: true } as { status: string; enabled: boolean },
 }));
 vi.mock("@/integrations/supabase/client.server", () => ({
   supabaseAdmin: {
+    rpc: async (fn: string) => {
+      if (fn !== "card_claim_payment") throw new Error(`unexpected rpc ${fn}`);
+      state.claims++;
+      return { data: state.claim, error: null };
+    },
     from: (table: string) => {
       let patch: Record<string, unknown> | null = null;
       const filters: [string, unknown][] = [];
+      if (table === "nfc_pocket_spends") {
+        const q = {
+          insert: async (row: Record<string, unknown>) => {
+            state.spends.push(row);
+            return { error: null };
+          },
+          select: () => ({ eq: () => ({ gt: async () => ({ data: state.spends, error: null }) }) }),
+          delete: () => ({ lt: async () => ({ error: null }), eq: async () => ({ error: null }) }),
+        };
+        return q;
+      }
       const result = () => {
-        if (table === "nfc_cards") return { data: { status: "active", enabled: true, pocket_address: from } };
+        if (table === "nfc_cards") return { data: { ...state.card, pocket_address: from } };
         if (table === "nfc_card_keys") return { data: { enc_key: state.key } };
         if (patch && state.failClaim && "txid" in patch && !("status" in patch))
           return {
@@ -69,6 +90,9 @@ prev.addOutput(
 let signedHex = "";
 beforeEach(async () => {
   vi.stubEnv("CARD_KEY_ENC", "synthetic-card-encryption-for-this-test-only");
+  vi.stubEnv("TXC_RPC_URL", "https://node.example");
+  vi.stubEnv("TXC_RPC_USER", "u");
+  vi.stubEnv("TXC_RPC_PASS", "p");
   state.key = await encryptKey(Buffer.from(privateKey).toString("hex"));
   state.payment = {
     id: "test-payment",
@@ -83,6 +107,12 @@ beforeEach(async () => {
   state.claimCode = "";
   state.reject = false;
   state.unspent = false;
+  state.claim = "ok";
+  state.claims = 0;
+  state.spends = [];
+  state.card = { status: "active", enabled: true };
+  node.tsd = "5.00000000";
+  node.fail = false;
   signedHex = "";
 });
 afterEach(() => {
@@ -90,10 +120,17 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** The node's answer to omni_getbalance for the pocket: enough TSD unless a test says otherwise. */
+const node = { tsd: "5.00000000", fail: false };
+
 function network(found = false) {
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.startsWith("https://node.example")) {
+      if (node.fail) return Response.json({ result: null, error: { message: "node down" } });
+      return Response.json({ result: { balance: node.tsd, reserved: "0" }, error: null });
+    }
     if (url.endsWith("/utxo"))
-      return Response.json([{ txid: prev.getId(), vout: 0, value: 100000 }]);
+      return Response.json([{ txid: prev.getId(), vout: 0, value: 100000, status: { confirmed: true } }]);
     if (url.endsWith(`/tx/${prev.getId()}/hex`)) return new Response(prev.toHex());
     if (url.includes("/fees/recommended")) return Response.json({ halfHourFee: 1, minimumFee: 1 });
     if (init?.method === "POST") {
@@ -121,7 +158,7 @@ describe("card uncertain-payment reservation", () => {
     expect(state.payment["txid"]).toBe(first.txid);
     const again = await executePayment("test-payment");
     expect(again.status).toBe("sending");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(1);
   });
   it("a later exact readback resolves pending without another payment", async () => {
     network();
@@ -130,14 +167,14 @@ describe("card uncertain-payment reservation", () => {
     const result = await executePayment("test-payment");
     expect(result.status).toBe("paid");
     expect(state.payment["status"]).toBe("paid");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(0);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
   });
   it("does not submit when saving/claiming the attempt fails and does not release the reservation", async () => {
     state.failClaim = true;
     const fetcher = network();
     expect((await executePayment("test-payment")).status).toBe("sending");
     expect(state.payment["status"]).toBe("pending");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(0);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
   });
   it("leaves already-paid records byte-for-byte unchanged", async () => {
     state.payment["status"] = "paid";
@@ -161,23 +198,27 @@ describe("card uncertain-payment reservation", () => {
     await executePayment("test-payment");
     expect(state.payment["status"]).toBe("pending");
     expect(state.payment["attempt_inputs"]).toEqual([`${prev.getId()}:0`]);
+    expect(state.payment["attempt_at"]).toBeTruthy();
+    // Time passes: the grace period runs from the attempt, not from the invoice.
+    state.payment["attempt_at"] = new Date(Date.now() - 3 * 60 * 1000).toISOString();
     state.unspent = true;
     const fetcher = network();
     const r = await executePayment("test-payment");
     expect(r.status).toBe("failed");
     expect(state.payment["status"]).toBe("failed");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(0);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
   });
-  it("does not release a card payment whose attempt is younger than two minutes", async () => {
+  it("does not release a card payment whose attempt is younger than two minutes, however old the invoice", async () => {
     network();
     await executePayment("test-payment");
-    state.payment["created_at"] = new Date().toISOString();
+    state.payment["created_at"] = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    expect(Date.now() - Date.parse(String(state.payment["attempt_at"]))).toBeLessThan(10_000);
     state.unspent = true;
     const fetcher = network();
     const r = await executePayment("test-payment");
     expect(r.status).toBe("sending");
     expect(state.payment["status"]).toBe("pending");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(0);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
     expect(fetcher.mock.calls.some((call) => String(call[0]).endsWith("/outspends"))).toBe(false);
   });
   it("a definite claim error returns failed, not sending", async () => {
@@ -185,6 +226,68 @@ describe("card uncertain-payment reservation", () => {
     state.claimCode = "23505";
     const fetcher = network();
     expect((await executePayment("test-payment")).status).toBe("failed");
-    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(0);
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+  });
+  it("claims the payment in the database right before signing, and declines when the claim says the card is off", async () => {
+    state.claim = "card_off";
+    const fetcher = network();
+    const r = await executePayment("test-payment");
+    expect(r.status).toBe("declined");
+    expect(state.claims).toBe(1);
+    expect(state.payment["status"]).toBe("declined");
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+  });
+  it("does not sign while another attempt on the card is in flight", async () => {
+    state.claim = "busy";
+    const fetcher = network();
+    const r = await executePayment("test-payment");
+    expect(r.status).toBe("sending");
+    expect(state.payment["status"]).toBe("pending");
+    expect(state.payment["txid"]).toBeNull();
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+  });
+  it("declines a pending row whose card was turned off, so it never lingers as sending", async () => {
+    state.card = { status: "active", enabled: false };
+    const fetcher = network();
+    const r = await executePayment("test-payment");
+    expect(r.status).toBe("declined");
+    expect(state.payment["status"]).toBe("declined");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("refuses to sign a TSD payment the pocket cannot cover, or whose balance the node cannot give", async () => {
+    node.tsd = "0.50000000";
+    let fetcher = network();
+    let r = await executePayment("test-payment");
+    expect(r.status).toBe("failed");
+    expect(String(state.payment["reason"])).toContain("does not hold enough TSD");
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+    state.payment["status"] = "pending";
+    node.tsd = "5";
+    node.fail = true;
+    fetcher = network();
+    r = await executePayment("test-payment");
+    expect(r.status).toBe("failed");
+    expect(String(state.payment["reason"])).toContain("TSD balance");
+    expect(fetcher.mock.calls.filter((call) => call[1]?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+  });
+  it("refuses to sign when a coin's value differs from its transaction", async () => {
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.startsWith("https://node.example")) return Response.json({ result: { balance: "5", reserved: "0" }, error: null });
+      if (url.endsWith("/utxo")) return Response.json([{ txid: prev.getId(), vout: 0, value: 90000, status: { confirmed: true } }]);
+      if (url.endsWith(`/tx/${prev.getId()}/hex`)) return new Response(prev.toHex());
+      if (url.includes("/fees/recommended")) return Response.json({ halfHourFee: 1, minimumFee: 1 });
+      return new Response("Not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const r = await executePayment("test-payment");
+    expect(r.status).toBe("failed");
+    expect(String(state.payment["reason"])).toContain("does not match");
+    expect(fetcher.mock.calls.filter((call) => (call[1] as RequestInit | undefined)?.method === "POST" && !String(call[0]).startsWith("https://node"))).toHaveLength(0);
+  });
+  it("records what it spent so the next tap is built from the truth, not the explorer's lag", async () => {
+    network();
+    await executePayment("test-payment");
+    expect(state.spends).toHaveLength(1);
+    expect(state.spends[0]!["pocket_address"]).toBe(from);
   });
 });

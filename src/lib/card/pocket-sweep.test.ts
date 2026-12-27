@@ -75,19 +75,42 @@ describe("moving a pocket home", () => {
     expect(Transaction.fromHex(b.hex).ins).toHaveLength(MAX_SWEEP_INPUTS);
     expect(b.remainingInputs).toBe(7);
   });
-  it("nothing to move: no coins, or coins too small to pay their own fee", () => {
-    expect(buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: [], txHex: {}, feeRate: 1 })).toEqual({ kind: "empty" });
+  it("nothing to move: no coins is empty; coins too small to pay their own fee are reported as dust, not empty", () => {
+    expect(buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: [], txHex: {}, feeRate: 1 })).toEqual({ kind: "empty", coins: 0, totalSats: 0 });
     const { list, txHex } = coins(1, 10_100);
-    expect(buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: list, txHex, feeRate: 1 })).toEqual({ kind: "empty" });
+    expect(buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: list, txHex, feeRate: 1 })).toEqual({ kind: "empty", coins: 1, totalSats: 10_100 });
   });
   it("TSD without fee money is stuck, not empty", () => {
-    expect(buildPocketSweep({ node, from, to, tsdUnits: 5n, coins: [], txHex: {}, feeRate: 1 })).toEqual({ kind: "needs-fee" });
+    expect(buildPocketSweep({ node, from, to, tsdUnits: 5n, coins: [], txHex: {}, feeRate: 1 })).toEqual({ kind: "needs-fee", coins: 0, totalSats: 0 });
     const { list, txHex } = coins(1, 10_100);
-    expect(buildPocketSweep({ node, from, to, tsdUnits: 5n, coins: list, txHex, feeRate: 1 })).toEqual({ kind: "needs-fee" });
+    expect(buildPocketSweep({ node, from, to, tsdUnits: 5n, coins: list, txHex, feeRate: 1 })).toEqual({ kind: "needs-fee", coins: 1, totalSats: 10_100 });
   });
   it("refuses a coin that is not the pocket's own", () => {
     const { list, txHex } = coins(1, 500_000, to);
-    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: list, txHex, feeRate: 1 })).toThrow();
+    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: list, txHex, feeRate: 1 })).toThrow("does not belong");
+  });
+  it("refuses a coin whose explorer value, id or output disagrees with its transaction, and a coin listed twice", () => {
+    const { list, txHex } = coins(2, 500_000);
+    const understated = [{ ...list[0]!, value: 400_000 }, list[1]!];
+    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: understated, txHex, feeRate: 1 })).toThrow("value does not match");
+    const wrongId = [{ ...list[0]!, txid: "cd".repeat(32) }, list[1]!];
+    const hexes = { ...txHex, ["cd".repeat(32)]: txHex[list[0]!.txid]! };
+    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: wrongId, txHex: hexes, feeRate: 1 })).toThrow("does not match its id");
+    const wrongVout = [{ ...list[0]!, vout: 4 }, list[1]!];
+    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: wrongVout, txHex, feeRate: 1 })).toThrow("not found");
+    expect(() => buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: [list[0]!, list[0]!], txHex, feeRate: 1 })).toThrow("listed twice");
+  });
+  it("names the coins it spends and the address it pays", () => {
+    const { list, txHex } = coins(2, 300_000);
+    const b = built(buildPocketSweep({ node, from, to, tsdUnits: 0n, coins: list, txHex, feeRate: 1 }));
+    expect(b.inputs.sort()).toEqual(list.map((c) => `${c.txid}:${c.vout}`).sort());
+    expect(b.to).toBe(to);
+  });
+  it("the largest batch stays under the size and fee ceilings at a normal rate", () => {
+    const { list, txHex } = coins(MAX_SWEEP_INPUTS, 100_000);
+    const b = built(buildPocketSweep({ node, from, to, tsdUnits: 1n, coins: list, txHex, feeRate: 10 }));
+    expect(Transaction.fromHex(b.hex).virtualSize()).toBeLessThan(20_000);
+    expect(b.feeSats).toBeLessThan(1_000_000);
   });
   it("refuses an absurd fee rate rather than sign it", () => {
     const { list, txHex } = coins(1, 50_000_000);
