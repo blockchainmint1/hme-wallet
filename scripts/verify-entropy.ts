@@ -5,18 +5,21 @@ function it(name: string, fn: () => void) {
   try { fn(); console.log("  PASS " + name); }
   catch (e) { failures++; console.log("  FAIL " + name + " -> " + (e as Error).message); }
 }
-function expect(actual: any) {
-  const eq = (a: any, b: any) => JSON.stringify(a) === JSON.stringify(b);
+function expect(actual: unknown) {
+  const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   return {
-    toBe: (v: any) => { if (actual !== v) throw new Error(`${actual} !== ${v}`); },
-    toEqual: (v: any) => { if (!eq(actual, v)) throw new Error("not equal"); },
-    toBeNull: () => { if (actual !== null) throw new Error(`expected null, got ${actual}`); },
+    toBe: (v: unknown) => { if (actual !== v) throw new Error(`${String(actual)} !== ${String(v)}`); },
+    toEqual: (v: unknown) => { if (!eq(actual, v)) throw new Error("not equal"); },
+    toBeNull: () => { if (actual !== null) throw new Error(`expected null, got ${String(actual)}`); },
     toBeTruthy: () => { if (!actual) throw new Error("expected truthy"); },
-    toHaveLength: (n: number) => { if (actual.length !== n) throw new Error(`length ${actual.length} !== ${n}`); },
-    toBeLessThan: (n: number) => { if (!(actual < n)) throw new Error(`${actual} >= ${n}`); },
+    toHaveLength: (n: number) => {
+      const len = (actual as { length?: number }).length;
+      if (len !== n) throw new Error(`length ${String(len)} !== ${n}`);
+    },
+    toBeLessThan: (n: number) => { if (!(Number(actual) < n)) throw new Error(`${String(actual)} >= ${n}`); },
     not: {
-      toBe: (v: any) => { if (actual === v) throw new Error("expected difference"); },
-      toEqual: (v: any) => { if (eq(actual, v)) throw new Error("expected difference"); },
+      toBe: (v: unknown) => { if (actual === v) throw new Error("expected difference"); },
+      toEqual: (v: unknown) => { if (eq(actual, v)) throw new Error("expected difference"); },
     },
   };
 }

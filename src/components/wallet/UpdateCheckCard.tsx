@@ -57,8 +57,9 @@ async function openDownload(url: string) {
       /* fall through */
     }
   }
-  window.open(url, "_system", "noopener,noreferrer") ||
+  if (!window.open(url, "_system", "noopener,noreferrer")) {
     window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 type Status = "idle" | "checking" | "current" | "update" | "unknown";

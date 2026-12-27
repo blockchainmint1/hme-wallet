@@ -11,12 +11,14 @@ export async function initObservability(): Promise<void> {
   const dsn = import.meta.env.VITE_SENTRY_DSN as string | undefined;
   if (!dsn) return;
   // Indirect dynamic imports so Vite doesn't try to resolve optional deps at build time.
-  const dynImport = new Function("m", "return import(m)") as (m: string) => Promise<any>;
+  const dynImport = new Function("m", "return import(m)") as (m: string) => Promise<unknown>;
   try {
-    const [cap, react] = await Promise.all([
+    const [capMod, reactMod] = await Promise.all([
       dynImport("@sentry/capacitor"),
       dynImport("@sentry/react"),
     ]);
+    const cap = capMod as { init: (opts: Record<string, unknown>, reactInit: unknown) => void };
+    const react = reactMod as { init: unknown };
     cap.init(
       {
         dsn,

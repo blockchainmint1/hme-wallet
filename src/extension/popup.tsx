@@ -33,7 +33,7 @@ import { checkLoginMessageShape } from "@/lib/hm-login-template";
 import { assessPassword } from "@/lib/security/password-strength";
 import { validateSiwe } from "@/lib/security/signing-policy";
 
-declare const chrome: any;
+import { chrome } from "./chrome";
 
 /** Set when this window was opened by a website request needing approval. */
 const REQ_ID = new URLSearchParams(window.location.search).get("req");
@@ -489,14 +489,14 @@ function Approve({ reqId, wallet, root }: { reqId: string; wallet: UnlockedWalle
   const account = deriveEvmAccount(root);
 
   useEffect(() => {
-    chrome.runtime.sendMessage({ type: "hm:get", id: reqId }, (r: ApprovalReq | null) => setReq(r ?? null));
+    chrome.runtime.sendMessage({ type: "hm:get", id: reqId }, (r: unknown) => setReq((r as ApprovalReq | null) ?? null));
   }, [reqId]);
 
   if (req === undefined) return <div className="spin">Loading request…</div>;
   if (req === null) return <div className="card"><h2>Request expired</h2><p className="desc">You can close this window.</p></div>;
 
   const host = new URL(req.origin).hostname;
-  const params = req.params as any;
+  const params = req.params as unknown[] & { message?: unknown };
   let title = "";
   let body: React.ReactNode = null;
   let signin: { ok: boolean; siteLabel?: string } | null = null;

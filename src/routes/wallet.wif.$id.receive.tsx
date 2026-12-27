@@ -18,6 +18,7 @@ export const Route = createFileRoute("/wallet/wif/$id/receive")({
 function WifReceivePage() {
   const { id } = Route.useParams();
   const entry = useMemo(() => getWifWallet(id), [id]);
+  const { copied, copy } = useCopyFeedback();
 
   if (!entry) {
     return (
@@ -31,7 +32,6 @@ function WifReceivePage() {
   const uriScheme = entry.chain === "txc" ? "texitcoin" : "iskandercoin";
   const address = entry.address;
   const chainLabel = entry.chain.toUpperCase();
-  const { copied, copy } = useCopyFeedback();
 
   return (
     <main className="mx-auto max-w-xl px-4 py-8">

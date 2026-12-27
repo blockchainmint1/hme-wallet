@@ -2,7 +2,7 @@
  * Isolated-world bridge between the page provider (inpage.ts) and the
  * extension background worker. Passes messages only — never sees keys.
  */
-declare const chrome: any;
+import { chrome } from "./chrome";
 
 window.addEventListener("message", (e) => {
   if (e.source !== window) return;
@@ -22,7 +22,8 @@ window.addEventListener("message", (e) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((m: { type?: string; event?: string; data?: unknown }) => {
+chrome.runtime.onMessage.addListener((raw: unknown) => {
+  const m = raw as { type?: string; event?: string; data?: unknown };
   if (m?.type === "hm:event" && typeof m.event === "string") {
     window.postMessage({ target: "hm-inpage", event: m.event, data: m.data }, window.location.origin);
   }

@@ -5,7 +5,17 @@
  *    the key only ever exists inside that window, after the user unlocks.
  * Connected sites (origin → public address) live in chrome.storage.local.
  */
-declare const chrome: any;
+import { chrome, type ChromeSender } from "./chrome";
+
+type RuntimeMessage = {
+  type?: string;
+  method?: unknown;
+  params?: unknown;
+  id?: string;
+  connect?: { address?: string };
+  error?: unknown;
+  result?: unknown;
+};
 
 const RPC_BASE = "https://mobile.honest.money/api/evm";
 const CHAINS: Record<string, string> = {
@@ -123,9 +133,10 @@ async function handleRpc(origin: string, method: string, params: unknown): Promi
   return err(4200, `honest.money doesn't support ${method}.`);
 }
 
-chrome.runtime.onMessage.addListener((msg: any, sender: any, sendResponse: (r: unknown) => void) => {
+chrome.runtime.onMessage.addListener((raw: unknown, sender: ChromeSender, sendResponse: (r: unknown) => void) => {
+  const msg = (raw ?? {}) as RuntimeMessage;
   // From web pages (via content script)
-  if (msg?.type === "hm:rpc") {
+  if (msg.type === "hm:rpc") {
     const origin = originOf(sender);
     if (!origin) { sendResponse(err(4100, "This page can't use the wallet.")); return false; }
     const method = String(msg.method);
@@ -139,15 +150,15 @@ chrome.runtime.onMessage.addListener((msg: any, sender: any, sendResponse: (r: u
 
   // From the approval window (extension pages only)
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("approve.html"))) return false;
-  if (msg?.type === "hm:get") {
-    const p = pending.get(msg.id);
+  if (msg.type === "hm:get") {
+    const p = msg.id ? pending.get(msg.id) : undefined;
     sendResponse(p ? { origin: p.origin, method: p.method, params: p.params, chainId: p.chainId } : null);
     return false;
   }
-  if (msg?.type === "hm:resolve") {
-    const p = pending.get(msg.id);
+  if (msg.type === "hm:resolve") {
+    const p = msg.id ? pending.get(msg.id) : undefined;
     if (!p) { sendResponse(false); return false; }
-    pending.delete(msg.id);
+    pending.delete(msg.id!);
     (async () => {
       if (msg.connect?.address) {
         const prev = (await getSites())[p.origin];

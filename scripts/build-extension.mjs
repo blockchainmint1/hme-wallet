@@ -116,8 +116,10 @@ if (missing.length) throw new Error("Extension shell references missing files:\n
 copyFileSync(join(root, "resources/hme-mark.png"), join(extDir, "icon.png"));
 
 rmSync(join(root, "public/hme-wallet-extension.zip"), { force: true });
-execSync(
-  `cd "${extDir}" && nix run nixpkgs#zip -- -qr "${join(root, "public/hme-wallet-extension.zip")}" .`,
-  { stdio: "inherit" },
-);
+const zipOut = join(root, "public/hme-wallet-extension.zip");
+try {
+  execSync(`cd "${extDir}" && nix run nixpkgs#zip -- -qr "${zipOut}" .`, { stdio: "inherit" });
+} catch {
+  execSync(`cd "${extDir}" && zip -qr "${zipOut}" .`, { stdio: "inherit" });
+}
 console.log("Extension built → public/hme-wallet-extension.zip");
