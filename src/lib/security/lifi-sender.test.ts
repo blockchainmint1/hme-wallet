@@ -1,15 +1,23 @@
 /** Actual local viem signing with a PUBLIC disposable test key; no network/funds. */
 import { beforeEach, expect, it, vi } from "vitest";
-import { createWalletClient, custom, decodeFunctionData, encodeFunctionData, erc20Abi, parseAbi, parseTransaction, recoverTransactionAddress, type Hex } from "viem";
+import { createWalletClient, custom, decodeFunctionData, encodeFunctionData, erc20Abi, keccak256, parseAbi, parseTransaction, recoverTransactionAddress, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { mainnet, base, bsc } from "viem/chains";
 import { sendEvmTransaction } from "@/lib/chains/evm-send";
 import { LIFI_DIAMOND, type LifiChain } from "./lifi-policy";
 const rpc = vi.hoisted(() => ({
   getTransactionCount: vi.fn(), getBlock: vi.fn(), estimateMaxPriorityFeePerGas: vi.fn(),
-  sendRawTransaction: vi.fn(), getTransaction: vi.fn(),
+  sendRawTransaction: vi.fn(), getTransaction: vi.fn(), getTransactionReceipt: vi.fn(),
 }));
 vi.mock("@/lib/chains/evm", () => ({ evmClient: () => rpc }));
+// The sender records every signed transaction before broadcasting and refuses
+// to send when it cannot; tests run in Node, so give it a store.
+const store = new Map<string, string>();
+vi.stubGlobal("localStorage", {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
+  removeItem: (k: string) => void store.delete(k),
+});
 // Well-known public test key; NEVER fund this account.
 const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as const;
@@ -31,8 +39,10 @@ beforeEach(() => {
   vi.resetAllMocks();
   rpc.getTransactionCount.mockResolvedValue(0);
   rpc.getBlock.mockResolvedValue({});
-  rpc.sendRawTransaction.mockResolvedValue(`0x${"22".repeat(32)}`);
+  // A real node answers with the hash of the bytes it received.
+  rpc.sendRawTransaction.mockImplementation(async ({ serializedTransaction }: { serializedTransaction: Hex }) => keccak256(serializedTransaction));
   rpc.getTransaction.mockResolvedValue({});
+  rpc.getTransactionReceipt.mockRejectedValue(Object.assign(new Error("not found"), { name: "TransactionReceiptNotFoundError" }));
 });
 it("actual signer produces exactly the confirmed 100 USDC approval bytes", async () => {
   const client = wallet(); const guard = vi.fn();
@@ -64,6 +74,10 @@ it("guard rejection prevents actual local signing and broadcast", async () => {
 it("nonce retry re-runs the guard before a second signature", async () => {
   const client = wallet(); const sign = vi.spyOn(client, "signTransaction");
   rpc.sendRawTransaction.mockRejectedValueOnce(new Error("nonce too low"));
+  // The refused attempt is nowhere on the network and its slot was taken, so
+  // the sender may move to a fresh nonce; the guard must run again first.
+  rpc.getTransaction.mockRejectedValueOnce(Object.assign(new Error("not found"), { name: "TransactionNotFoundError" }));
+  rpc.getTransactionCount.mockResolvedValueOnce(0).mockResolvedValueOnce(0).mockResolvedValue(1);
   const guard = vi.fn().mockImplementationOnce(() => undefined).mockImplementationOnce(() => { throw new Error("approval cancelled"); });
   await expect(sendEvmTransaction("eth", client, { to: token, data, value: 0n }, guard)).rejects.toThrow("cancelled");
   expect(guard).toHaveBeenCalledTimes(2);

@@ -17,8 +17,53 @@
 
 export const DEFAULT_PROFILE_ID = "default";
 
-const LIST_KEY = "hme.profiles.v1";
-const ACTIVE_KEY = "hme.profile.active.v1";
+export const PROFILE_LIST_KEY = "hme.profiles.v1";
+export const ACTIVE_PROFILE_KEY = "hme.profile.active.v1";
+const LIST_KEY = PROFILE_LIST_KEY;
+const ACTIVE_KEY = ACTIVE_PROFILE_KEY;
+/** The encrypted wallet envelope's base key (see txc/storage.ts). */
+export const WALLET_ENVELOPE_BASE = "txc.wallet.v1";
+
+/**
+ * Every side store a profile owns, by base key. The default profile's copies
+ * are unprefixed, so deleting it has to remove exactly these; other profiles
+ * are removed by prefix. `src/lib/profile-side-keys.test.ts` checks this list
+ * against every `scopedKey(` call in the source, so a new store cannot be
+ * forgotten.
+ */
+export const PROFILE_SIDE_KEYS: readonly string[] = [
+  "hme.wif.v1",
+  "hme.watch-only.v1",
+  "hme.vault-link.v1",
+  "hme.chain-labels.v1",
+  "hme.rotation-policy",
+  "hme:features",
+  "hme:desktop:features:v1",
+  "hme:tsd-cashout-key",
+  "hme:tsd-cashout-orders",
+  "hme:tsd-mint-orders",
+  "hme:tsd-account-link",
+  "hme:nectar-links",
+  "hme:delegate-links",
+  "hme:trading-branches",
+  "hme:trading-pocket-account",
+  "hme:seeds-pocket-found",
+  "hme:card-pocket-next",
+  "hme.staged-writes.v1",
+];
+/** Side stores keyed with a suffix (one record per fingerprint, etc.). */
+export const PROFILE_SIDE_PREFIXES: readonly string[] = ["hme.desktop.balance-history.v1"];
+/**
+ * Bases that pass through `scopedKey` only to adopt an old per-profile copy
+ * into a device-wide setting. They are display choices, not wallet data, and
+ * stay when a wallet is deleted.
+ */
+export const DEVICE_WIDE_ADOPTED_KEYS: readonly string[] = [
+  "hme.chains.order.v1",
+  "hme.chains.enabled.v1",
+  "hme:tokens:custom:v1",
+  "hme:tokens:hidden:v1",
+];
 /** Fired whenever the profile list or the active profile changes. */
 export const PROFILES_CHANGED_EVENT = "hme:profiles-changed";
 
@@ -50,14 +95,16 @@ function readList(): ProfileRecord[] {
   }
 }
 
+/** Throws when the registry cannot be written: a wallet must never be saved where the list cannot find it. */
 function writeList(list: ProfileRecord[]): void {
   const s = ls();
-  if (!s) return;
+  if (!s) throw new Error("This browser's storage is not available, so the wallet list couldn't be saved.");
   try {
     s.setItem(LIST_KEY, JSON.stringify(list));
   } catch {
-    /* quota — non-fatal */
+    throw new Error("This browser's storage for Honest Money is full, so the wallet list couldn't be saved.");
   }
+  if (s.getItem(LIST_KEY) !== JSON.stringify(list)) throw new Error("The wallet list did not save.");
 }
 
 function emit(): void {
@@ -110,20 +157,26 @@ export function activeProfileId(): string {
   if (!s) return DEFAULT_PROFILE_ID;
   const id = s.getItem(ACTIVE_KEY);
   if (!id) return DEFAULT_PROFILE_ID;
-  // Guard against a stale pointer to a deleted profile.
-  const known = listProfileIds();
-  return known.includes(id) ? id : DEFAULT_PROFILE_ID;
+  if (listProfileIds().includes(id)) return id;
+  // The registry lost this profile but its wallet is still there: stay on it
+  // rather than silently pointing every read and write at the default wallet.
+  if (s.getItem(scopedKey(WALLET_ENVELOPE_BASE, id))) return id;
+  return DEFAULT_PROFILE_ID;
 }
 
+/** Throws when the pointer cannot be written, so a caller never believes a switch happened. */
 export function setActiveProfileId(id: string): void {
   const s = ls();
-  if (!s) return;
+  if (!s) throw new Error("This browser's storage is not available.");
   try {
     if (id === DEFAULT_PROFILE_ID) s.removeItem(ACTIVE_KEY);
     else s.setItem(ACTIVE_KEY, id);
   } catch {
-    /* noop */
+    throw new Error("This browser's storage for Honest Money is full, so the wallet couldn't be made active.");
   }
+  const now = s.getItem(ACTIVE_KEY);
+  if ((id === DEFAULT_PROFILE_ID && now !== null) || (id !== DEFAULT_PROFILE_ID && now !== id))
+    throw new Error("The active wallet did not change.");
   emit();
 }
 
@@ -142,15 +195,34 @@ export function scopedKey(base: string, id: string = activeProfileId()): string 
   return id === DEFAULT_PROFILE_ID ? base : `p:${id}:${base}`;
 }
 
-/** Remove every localStorage entry belonging to a non-default profile. */
-export function purgeProfileStorage(id: string): void {
-  const s = ls();
-  if (!s || id === DEFAULT_PROFILE_ID) return;
+/** Every localStorage key that belongs to `id`, the envelope included. */
+export function profileStorageKeys(id: string, s: Storage | null = ls()): string[] {
+  if (!s) return [];
+  const out: string[] = [];
+  if (id === DEFAULT_PROFILE_ID) {
+    const exact = new Set<string>([WALLET_ENVELOPE_BASE, ...PROFILE_SIDE_KEYS]);
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (!k || k.startsWith("p:")) continue;
+      if (exact.has(k) || PROFILE_SIDE_PREFIXES.some((p) => k.startsWith(p))) out.push(k);
+    }
+    return out;
+  }
   const prefix = `p:${id}:`;
-  const doomed: string[] = [];
   for (let i = 0; i < s.length; i++) {
     const k = s.key(i);
-    if (k && k.startsWith(prefix)) doomed.push(k);
+    if (k && k.startsWith(prefix)) out.push(k);
   }
-  for (const k of doomed) s.removeItem(k);
+  return out;
+}
+
+/**
+ * Remove every localStorage entry belonging to a profile: by prefix for added
+ * profiles, by the side-store inventory for the default one, whose keys are
+ * unprefixed. Other profiles and device-wide settings are untouched.
+ */
+export function purgeProfileStorage(id: string): void {
+  const s = ls();
+  if (!s) return;
+  for (const k of profileStorageKeys(id, s)) s.removeItem(k);
 }

@@ -12,6 +12,7 @@
  * as signed raw transaction hex.
  */
 import { payments, Psbt, Transaction } from "bitcoinjs-lib";
+import { scriptFor, verifyInputs, type InputScript } from "@/lib/utxo/input-check";
 import { deriveVaultAddress, VAULT_CHAIN_META } from "./derive";
 import type { VaultPairing, VaultUtxoChain } from "./pairing";
 import type { VaultChainScan, VaultUtxo } from "./scan";
@@ -21,10 +22,35 @@ export function nextVaultChangeIndex(scan: Pick<VaultChainScan, "used">): number
   return scan.used.reduce((next, address) => address.change === 1 ? Math.max(next, address.index + 1) : next, 0);
 }
 
-/** Freeze all non-signature transaction fields to the reviewed unsigned PSBT. */
-export function verifySignedAgainstPsbt(hex: string, psbtBase64: string, context = "payment"): string {
+/** The fee a PSBT's inputs and outputs imply, from the input records the PSBT itself carries. */
+export function psbtFeeSats(psbt: Psbt): bigint {
+  let inSum = 0n;
+  psbt.data.inputs.forEach((data, i) => {
+    const ref = psbt.txInputs[i]!;
+    if (data.witnessUtxo) inSum += BigInt(data.witnessUtxo.value);
+    else if (data.nonWitnessUtxo) {
+      const prev = Transaction.fromBuffer(Buffer.from(data.nonWitnessUtxo));
+      const txid = Array.from(ref.hash).reverse().map((b) => b.toString(16).padStart(2, "0")).join("");
+      if (prev.getId() !== txid) throw new Error("A coin's previous transaction does not match its id.");
+      const o = prev.outs[ref.index];
+      if (!o) throw new Error("A coin's output was not found in its previous transaction.");
+      inSum += BigInt(o.value);
+    } else throw new Error("A coin has no value record.");
+  });
+  const outSum = psbt.txOutputs.reduce((s, o) => s + BigInt(o.value), 0n);
+  return inSum - outSum;
+}
+
+/**
+ * Freeze all non-signature transaction fields to the reviewed unsigned PSBT,
+ * and when the planned fee is given, require the authenticated input values
+ * minus the outputs to equal it.
+ */
+export function verifySignedAgainstPsbt(hex: string, psbtBase64: string, context = "payment", expectedFeeSats?: number): string {
   const tx = Transaction.fromHex(hex.trim());
   const psbt = Psbt.fromBase64(psbtBase64);
+  if (expectedFeeSats !== undefined && psbtFeeSats(psbt) !== BigInt(expectedFeeSats))
+    throw new Error(`The ${context}'s network fee is not the fee that was planned. Nothing was broadcast.`);
   const bytesEqual = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
   const inputs = psbt.txInputs;
   const outputs = psbt.txOutputs;
@@ -99,6 +125,24 @@ export function buildVaultPsbt(req: VaultPsbtRequest): BuiltVaultPsbt {
   const meta = VAULT_CHAIN_META[req.chain];
   const dust = req.dustSats ?? (req.chain === "txc" || req.chain === "isk" ? 10_000 : 546);
   const fp = fpBytes(req.pairing.fp);
+  // Every coin is checked against the script its paired key derives and, for
+  // legacy coins, the raw previous transaction's value, before the PSBT the
+  // Vault will sign is built.
+  verifyInputs(
+    req.inputs.map((u) => {
+      const derived = deriveVaultAddress(req.pairing, req.chain, u.purpose, u.change, u.index);
+      const kind: InputScript = u.purpose === 84 ? "p2wpkh" : u.purpose === 49 ? "p2sh-p2wpkh" : "p2pkh";
+      const script = scriptFor(kind, derived.pubkey, meta.network);
+      return {
+        ...u,
+        kind,
+        script,
+        nonWitnessUtxoHex: req.prevTxHex[`${u.txid}:${u.vout}`],
+        witnessScriptHex: kind === "p2pkh" ? undefined : Array.from(script, (b) => b.toString(16).padStart(2, "0")).join(""),
+      };
+    }),
+    (u) => ({ kind: u.kind, script: u.script }),
+  );
 
   const totalIn = req.inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = req.outputs.reduce((s, o) => s + o.valueSats, 0);

@@ -15,6 +15,7 @@ import {
 } from "@/lib/profiles";
 import { clearBalanceHistory } from "@/lib/desktop/history";
 import { migrateLegacyCashoutKey, setCashoutApiKey } from "@/lib/cashout/api-key";
+import { commitStagedWrites, completeStagedWrites } from "./upgrade-journal";
 /**
  * Encrypted wallet storage for the TEXITcoin web wallet.
  *
@@ -144,11 +145,36 @@ async function deriveKey(
   );
 }
 
-export async function saveWallet(
-  unlocked: UnlockedWallet,
-  password: string,
-): Promise<StoredWalletEnvelope> {
-  if (typeof window === "undefined") throw new Error("saveWallet requires a browser");
+/** Thrown when a save would land on a slot that already holds a wallet. */
+export class WalletExistsError extends Error {
+  constructor() {
+    super("A wallet is already saved in this slot. Nothing was replaced.");
+    this.name = "WalletExistsError";
+  }
+}
+/** Thrown when the exact envelope a replacement was based on is no longer what is stored. */
+export class WalletChangedError extends Error {
+  constructor() {
+    super("The saved wallet changed while this was being written. Nothing was replaced.");
+    this.name = "WalletChangedError";
+  }
+}
+
+const STORE_LOCK = "hme:wallet-store";
+
+/**
+ * Run `fn` while no other tab or window of this origin is writing wallet
+ * records. Browsers without Web Locks (none that run this app) run it at once;
+ * the check-then-write inside is still atomic within one tab.
+ */
+export async function withWalletStoreLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks) return fn();
+  return locks.request(STORE_LOCK, async () => fn());
+}
+
+/** Encrypt an unlocked wallet into a fresh envelope at the current KDF cost. Writes nothing. */
+export async function encryptEnvelope(unlocked: UnlockedWallet, password: string): Promise<StoredWalletEnvelope> {
   const keyOnly = unlocked.mode === "keyonly";
   const vault = unlocked.mode === "vault";
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -164,8 +190,7 @@ export async function saveWallet(
   const ct = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv: toAB(iv) }, key, toAB(payload)),
   );
-
-  const env: StoredWalletEnvelope = {
+  return {
     v: 1,
     kind: unlocked.kind,
     label: unlocked.label,
@@ -179,9 +204,55 @@ export async function saveWallet(
     ...(keyOnly ? { mode: "keyonly" as const } : {}),
     ...(vault ? { mode: "vault" as const } : {}),
   };
-  // Envelope first: if storage is full, no profile entry is left without an envelope.
-  safeSetItem(walletKey(), JSON.stringify(env));
-  registerProfile(activeProfileId());
+}
+
+export interface SaveWalletOptions {
+  /** The slot to write. Captured by the caller before any await; defaults to the active profile at call time. */
+  profileId?: string;
+  /**
+   * The exact stored text this write replaces. Without it the slot must be
+   * empty: a save never overwrites a wallet it did not read.
+   */
+  replace?: string;
+}
+
+/**
+ * Store `unlocked` encrypted with `password`. The target slot is fixed when
+ * the call starts, so a profile switch or another save during the (slow) key
+ * derivation can never redirect the write; and the slot is checked right
+ * before writing: empty unless `replace` names the exact text being replaced.
+ */
+export async function saveWallet(
+  unlocked: UnlockedWallet,
+  password: string,
+  options: SaveWalletOptions = {},
+): Promise<StoredWalletEnvelope> {
+  if (typeof window === "undefined") throw new Error("saveWallet requires a browser");
+  const target = options.profileId ?? activeProfileId();
+  const env = await encryptEnvelope(unlocked, password);
+  const text = JSON.stringify(env);
+  await withWalletStoreLock(() => {
+    const key = walletKey(target);
+    const current = localStorage.getItem(key);
+    if (options.replace !== undefined) {
+      if (current !== options.replace) throw new WalletChangedError();
+    } else if (current !== null) {
+      throw new WalletExistsError();
+    }
+    // Envelope first: if storage is full, no profile entry is left without an envelope.
+    safeSetItem(key, text);
+    if (localStorage.getItem(key) !== text) throw new Error("The wallet did not save. Nothing was changed.");
+    try {
+      registerProfile(target);
+    } catch (e) {
+      // Unreachable from the list means unreachable to the member: undo our own write.
+      if (localStorage.getItem(key) === text) {
+        if (options.replace !== undefined) localStorage.setItem(key, options.replace);
+        else localStorage.removeItem(key);
+      }
+      throw e;
+    }
+  });
   return env;
 }
 
@@ -257,13 +328,26 @@ export async function upgradeKeyOnlyToSeed(
   passphrase: string,
   password: string,
   oldRoot: BIP32Interface,
+  profileId: string = activeProfileId(),
 ): Promise<UnlockedWallet> {
   if (typeof window === "undefined") throw new Error("upgradeKeyOnlyToSeed requires a browser");
+  const envKey = walletKey(profileId);
+  const before = localStorage.getItem(envKey);
+  const env = loadEnvelope(profileId);
+  if (!before || !env) throw new Error("There is no wallet to upgrade in this slot.");
+  if (env.mode !== "keyonly") throw new Error("Only a key-only wallet can be upgraded to a seed phrase.");
+  // One password unlocks every wallet on this device, so the upgraded
+  // envelope must use the password that opens the current one.
+  if (!(await verifyWalletPassword(password, profileId)))
+    throw new Error("Use the password that unlocks this wallet.");
+
   const seed = await seedFromMnemonic(mnemonic, passphrase);
   const newRoot = rootFromSeed(seed);
 
-  const { reencryptAllWifs } = await import("@/lib/wif/store");
-  await reencryptAllWifs(oldRoot, newRoot);
+  const { rewrapAllWifs, wifStorageKey } = await import("@/lib/wif/store");
+  const wifKey = wifStorageKey(profileId);
+  const wifBefore = localStorage.getItem(wifKey);
+  const wifAfter = await rewrapAllWifs(oldRoot, newRoot, profileId);
 
   const unlocked: UnlockedWallet = {
     mnemonic,
@@ -272,13 +356,29 @@ export async function upgradeKeyOnlyToSeed(
     label: "Main wallet",
     mode: "seed",
   };
-  await saveWallet(unlocked, password);
+  const text = JSON.stringify(await encryptEnvelope(unlocked, password));
+  await withWalletStoreLock(() => {
+    if (localStorage.getItem(envKey) !== before || localStorage.getItem(wifKey) !== wifBefore)
+      throw new WalletChangedError();
+    // Envelope and rewrapped keys change as one unit: staged first, then
+    // applied; an interruption is finished by the next read of either.
+    commitStagedWrites(profileId, wifAfter === null ? { [envKey]: text } : { [envKey]: text, [wifKey]: wifAfter });
+    registerProfile(profileId);
+  });
+  seed.fill(0);
   return unlocked;
 }
 
 export function loadEnvelope(profileId?: string): StoredWalletEnvelope | null {
   if (typeof window === "undefined") return null;
-  const raw = localStorage.getItem(walletKey(profileId));
+  const id = profileId ?? activeProfileId();
+  // An interrupted two-record change is finished before anything is read.
+  try {
+    completeStagedWrites(id);
+  } catch {
+    /* journal kept; the records read below are the pre-change ones */
+  }
+  const raw = localStorage.getItem(walletKey(id));
   if (!raw) return null;
   try {
     return JSON.parse(raw) as StoredWalletEnvelope;
@@ -292,9 +392,12 @@ export function isKeyOnlyWallet(): boolean {
   return loadEnvelope()?.mode === "keyonly";
 }
 
-export async function unlockWallet(password: string): Promise<UnlockedWallet | null> {
-  const env = loadEnvelope();
+export async function unlockWallet(password: string, profileId?: string): Promise<UnlockedWallet | null> {
+  if (typeof window === "undefined") return null;
+  const target = profileId ?? activeProfileId();
+  const env = loadEnvelope(target);
   if (!env) return null;
+  const stored = localStorage.getItem(walletKey(target));
   try {
     const iterations = env.iterations ?? LEGACY_ITERATIONS;
     const key = await deriveKey(password, b64decode(env.salt), iterations);
@@ -332,11 +435,12 @@ export async function unlockWallet(password: string): Promise<UnlockedWallet | n
 
     // Silent KDF upgrade: if this envelope predates the current cost (or has
     // no recorded iteration count), transparently re-encrypt at the stronger
-    // setting now that we hold the correct password and plaintext. Best-effort
-    // only — a failure here must never block a successful unlock.
-    if ((env.iterations ?? LEGACY_ITERATIONS) < PBKDF2_ITERATIONS) {
+    // setting now that we hold the correct password and plaintext. It may
+    // replace only the exact text it decrypted, in the slot it read it from.
+    // Best-effort only: a failure here must never block a successful unlock.
+    if ((env.iterations ?? LEGACY_ITERATIONS) < PBKDF2_ITERATIONS && stored !== null) {
       try {
-        await saveWallet(unlocked, password);
+        await saveWallet(unlocked, password, { profileId: target, replace: stored });
       } catch {
         /* keep the old envelope; user is still unlocked */
       }
@@ -363,20 +467,7 @@ export async function verifyWalletPassword(password: string, profileId: string):
 
 export function deleteWallet(): void {
   if (typeof window === "undefined") return;
-  const id = activeProfileId();
-  // Assign any legacy device-wide cash-out key to its owner before purging, so
-  // removing the owner takes its key with it.
-  migrateLegacyCashoutKey();
-  localStorage.removeItem(walletKey(id));
-  clearBalanceHistory(id);
-  // The default wallet's side stores are unprefixed and never purged; clear
-  // its TSD cash-out key (a re-obtainable account token) explicitly.
-  if (id === DEFAULT_PROFILE_ID) setCashoutApiKey(null, DEFAULT_PROFILE_ID);
-  if (id !== DEFAULT_PROFILE_ID) {
-    purgeProfileStorage(id);
-    unregisterProfile(id);
-    setActiveProfileId(DEFAULT_PROFILE_ID);
-  }
+  deleteProfileWallet(activeProfileId());
 }
 
 /**
@@ -386,16 +477,20 @@ export function deleteWallet(): void {
  */
 export function deleteProfileWallet(profileId: string): void {
   if (typeof window === "undefined") return;
+  // Assign any legacy device-wide cash-out key to its owner before purging, so
+  // removing the owner takes its key with it.
   migrateLegacyCashoutKey();
+  const wasActive = profileId === activeProfileId();
   localStorage.removeItem(walletKey(profileId));
   clearBalanceHistory(profileId);
   if (profileId === DEFAULT_PROFILE_ID) setCashoutApiKey(null, DEFAULT_PROFILE_ID);
-  if (profileId !== DEFAULT_PROFILE_ID) {
-    purgeProfileStorage(profileId);
-    unregisterProfile(profileId);
-  }
+  // Every side store the wallet owned goes with it: imported keys, watch-only
+  // entries, Vault pairing, links, labels and card pocket counters. The
+  // default wallet's copies are unprefixed, so they are removed by inventory.
+  purgeProfileStorage(profileId);
+  if (profileId !== DEFAULT_PROFILE_ID) unregisterProfile(profileId);
   // If the active vault was removed, fall back to whichever profile remains.
-  if (profileId === activeProfileId()) {
+  if (wasActive) {
     const remaining = listProfileIds().find((id) => id !== profileId);
     setActiveProfileId(remaining ?? DEFAULT_PROFILE_ID);
   }
@@ -492,7 +587,14 @@ export function readWalletStartupState(): WalletStartupState {
   // device's only envelope (e.g. the active pointer names a profile whose
   // wallet was removed), so setup must not be offered on its account.
   let damaged = false;
-  for (const id of listProfileIds()) {
+  const ids = new Set(listProfileIds());
+  // Envelopes the registry lost track of are still wallets on this device.
+  const s = window.localStorage;
+  for (let i = 0; i < s.length; i++) {
+    const k = s.key(i);
+    if (k && k.startsWith("p:") && k.endsWith(`:${STORAGE_KEY}`)) ids.add(k.slice(2, -(STORAGE_KEY.length + 1)));
+  }
+  for (const id of ids) {
     if (id === active) continue;
     if (!localStorage.getItem(walletKey(id))) continue;
     if (loadEnvelope(id) === null) damaged = true;
@@ -550,30 +652,33 @@ export async function saveWalletToNewProfile(
   unlocked: UnlockedWallet,
   password: string,
 ): Promise<string> {
-  const id = newProfileId();
-  registerProfile(id);
-  setActiveProfileId(id);
+  // A fresh id that nothing on the device uses: not in the list, no envelope,
+  // no side records. The write itself re-checks the slot is still empty.
+  let id = newProfileId();
+  for (let tries = 0; tries < 8 && (listProfileIds().includes(id) || localStorage.getItem(walletKey(id)) !== null); tries++)
+    id = newProfileId();
+  if (listProfileIds().includes(id) || localStorage.getItem(walletKey(id)) !== null)
+    throw new Error("Couldn't find a free slot for the new wallet.");
+  // The active pointer moves only after the wallet is saved and listed, so a
+  // concurrent save elsewhere keeps writing to the wallet it started on.
+  await saveWallet(unlocked, password, { profileId: id });
   try {
-    await saveWallet(unlocked, password);
+    setActiveProfileId(id);
   } catch (e) {
-    unregisterProfile(id);
-    setActiveProfileId(DEFAULT_PROFILE_ID);
-    throw e;
+    throw new Error(
+      `The wallet was saved and is in your wallet list, but could not be made active: ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
   return id;
 }
 
-/** Switch profiles and unlock the target with the shared password. */
+/** Unlock `profileId` with the shared password, then make it active. The pointer never moves on failure. */
 export async function unlockProfile(
   profileId: string,
   password: string,
 ): Promise<UnlockedWallet | null> {
-  const previous = activeProfileId();
+  const w = await unlockWallet(password, profileId);
+  if (!w) return null;
   setActiveProfileId(profileId);
-  const w = await unlockWallet(password);
-  if (!w) {
-    setActiveProfileId(previous);
-    return null;
-  }
   return w;
 }

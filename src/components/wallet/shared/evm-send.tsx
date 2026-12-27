@@ -58,7 +58,8 @@ import { hapticSuccess, hapticError } from "@/lib/native/ui";
 import { confirmWithBiometric } from "@/lib/native/biometric";
 import { useFeature } from "@/lib/feature-prefs";
 import { addPendingTx } from "@/lib/pending-tx";
-import { sendEvmTransaction } from "@/lib/chains/evm-send";
+import { estimateEvmSendCost, sendEvmTransaction, type EvmTxRequest } from "@/lib/chains/evm-send";
+import { assertSessionGeneration, sessionGeneration } from "@/lib/txc/session-cache";
 import { loadPairing } from "@/lib/vault-link/pairing";
 import { evmSourceAddress, prepareVaultEvmSend } from "@/lib/vault-link/evm-send";
 import { VaultEvmSigning } from "@/components/wallet/VaultEvmSigning";
@@ -232,6 +233,32 @@ function EvmSendForm({ chain, search = {}, backTo = "/wallet" }: EvmSendProps) {
     }
   };
 
+  /** The exact request that will be signed, or null while the form is incomplete. */
+  const request = useMemo((): EvmTxRequest | null => {
+    if (!isAddress(to) || !amount || Number(amount) <= 0) return null;
+    try {
+      if (asset.kind === "native") return { to: to as Address, value: parseEther(amount as `${number}`) };
+      return { to: asset.token.address, data: encodeTransfer(to as Address, tokenAmountToRaw(amount, asset.token.decimals)), value: 0n };
+    } catch {
+      return null;
+    }
+  }, [to, amount, asset]);
+
+  // The most this send can cost in network fees. Shown before approval and
+  // enforced at signing time (HME-CORE-010).
+  const feeEstimate = useQuery({
+    queryKey: ["evm-send-fee", chainId, address, request?.to, request?.data ?? "", String(request?.value ?? 0n)],
+    enabled: !!address && !!request && !isVault,
+    refetchInterval: 20_000,
+    retry: 1,
+    queryFn: () => estimateEvmSendCost(chainId, address as Address, request!),
+  });
+  const feeLine = feeEstimate.data
+    ? `Network fee: up to ${formatEth(feeEstimate.data.maxCostWei)} ${meta.nativeSymbol}`
+    : feeEstimate.isError
+      ? "Network fee could not be estimated."
+      : "Estimating network fee…";
+
   const send = useMutation({
     mutationFn: async () => {
       if (!address) throw new Error(isVault ? "Pair this Vault's Ethereum address before sending." : "Wallet locked");
@@ -251,10 +278,16 @@ function EvmSendForm({ chain, search = {}, backTo = "/wallet" }: EvmSendProps) {
         return { kind: "vault" as const, payload };
       }
       if (!account) throw new Error("Wallet locked");
+      if (!request) throw new Error("Enter a valid recipient and amount");
+      const approvedFee = feeEstimate.data?.maxCostWei;
+      if (approvedFee == null) throw new Error("The network fee has not been estimated yet. Wait a moment and try again.");
+      // The session that approved this send must be the one that signs it.
+      const generation = sessionGeneration();
+      const profileId = activeProfileId;
 
       const ok = await confirmWithBiometric(`Confirm sending ${symbol}`);
       if (!ok) throw new Error("Biometric confirmation was cancelled");
-
+      assertSessionGeneration(generation, profileId);
 
       const walletClient = createWalletClient({
         account,
@@ -262,23 +295,25 @@ function EvmSendForm({ chain, search = {}, backTo = "/wallet" }: EvmSendProps) {
         transport: http(`/api/evm/${chainId}`),
       });
 
-      if (asset.kind === "native") {
-        const value = parseEther(amount as `${number}`);
-        const hash = await sendEvmTransaction(chainId, walletClient, {
-          to: to as Address,
-          value,
-        });
-        return { kind: "sent" as const, hash };
-      }
-
-      // ERC20 transfer(to, amount)
-      const raw = tokenAmountToRaw(amount, asset.token.decimals);
-      const data = encodeTransfer(to as Address, raw);
-      const hash = await sendEvmTransaction(chainId, walletClient, {
-        to: asset.token.address,
-        data,
-        value: 0n,
-      });
+      const hash = await sendEvmTransaction(
+        chainId,
+        walletClient,
+        request,
+        (prepared) => {
+          assertSessionGeneration(generation, profileId);
+          const sender = typeof prepared.account === "string" ? prepared.account : (prepared.account as { address?: string } | undefined)?.address;
+          if (
+            sender?.toLowerCase() !== account.address.toLowerCase() ||
+            prepared.chainId !== meta.viemChain.id ||
+            prepared.to?.toLowerCase() !== request.to.toLowerCase() ||
+            (prepared.data ?? "0x") !== (request.data ?? "0x") ||
+            (prepared.value ?? 0n) !== (request.value ?? 0n)
+          )
+            throw new Error("The prepared transaction differs from what you approved, so nothing was sent.");
+        },
+        undefined,
+        { maxFeeWei: approvedFee },
+      );
       return { kind: "sent" as const, hash };
     },
     onError: (e: Error) => {
@@ -488,13 +523,14 @@ function EvmSendForm({ chain, search = {}, backTo = "/wallet" }: EvmSendProps) {
           {(nativeBal.isError || tokenBalances.some((q) => q.isError)) && <div className="text-sm text-destructive">
             Balances could not be loaded. <Button variant="link" onClick={() => { void nativeBal.refetch(); tokenBalances.forEach((q) => { void q.refetch(); }); }}>Retry</Button>
           </div>}
+          {!isVault && request && address && <p className="text-xs text-muted-foreground">{feeLine}</p>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
           <AlertDialog>
             <AlertDialogTrigger asChild>
               <Button
                 onClick={() => setError(null)}
-                disabled={!address || !to || !amount || safety.blocked || send.isPending}
+                disabled={!address || !to || !amount || safety.blocked || send.isPending || (!isVault && !feeEstimate.data)}
                 className="w-full"
                 size="lg"
               >
@@ -513,6 +549,11 @@ function EvmSendForm({ chain, search = {}, backTo = "/wallet" }: EvmSendProps) {
                     <code className="block font-mono break-all text-xs bg-muted rounded p-2">
                       {to}
                     </code>
+                    {!isVault && feeEstimate.data && (
+                      <div className="text-muted-foreground text-xs">
+                        Network fee: up to {formatEth(feeEstimate.data.maxCostWei)} {meta.nativeSymbol}. The transaction is refused if the fee would be higher.
+                      </div>
+                    )}
                     {asset.kind === "erc20" && (
                       <div className="text-muted-foreground text-xs">
                         Gas paid in {meta.nativeSymbol}.

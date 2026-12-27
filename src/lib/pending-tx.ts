@@ -39,7 +39,8 @@ function readAll(): PendingTx[] {
     const list = JSON.parse(raw) as PendingTx[];
     if (!Array.isArray(list)) return [];
     const now = Date.now();
-    return list.filter((t) => t && t.hash && now - t.createdAt < MAX_AGE_MS);
+    // Settled entries age out; an unresolved one stays until it settles.
+    return list.filter((t) => t && t.hash && (!t.status || now - t.createdAt < MAX_AGE_MS));
   } catch {
     return [];
   }
@@ -132,6 +133,7 @@ export function usePendingTxs(
           );
           writeAll(list);
         } else if ((await checkPendingEvmTx(chain, t.hash)) === "dropped") {
+          // "dropped" is only reported when the nonce slot provably went elsewhere.
           writeAll(readAll().map((x) => x.hash.toLowerCase() === t.hash.toLowerCase() ? { ...x, status: "dropped" as const } : x));
         }
       } catch {

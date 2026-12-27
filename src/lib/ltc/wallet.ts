@@ -8,6 +8,13 @@ import type { BIP32Interface } from "bip32";
 import { payments, Psbt } from "bitcoinjs-lib";
 import { LTC_NETWORK, LTC_DERIVATION_PATHS, type LtcDerivationKind } from "./network";
 import { opReturnScript } from "@/lib/utxo/op-return";
+import { checkSignedFee, scriptFor, verifyInputs } from "@/lib/utxo/input-check";
+import { assertLiveSigner } from "@/lib/txc/live-signer";
+
+/** Ceilings for one ordinary transaction's fee: absolute, and per vbyte. */
+export const LTC_MAX_FEE_RATE = 5_000;
+export const LTC_MAX_FEE_SATS = 5_000_000n;
+export const LTC_MAX_FEE_5_000 = 5_000;
 
 export type AddressKind = LtcDerivationKind;
 
@@ -102,12 +109,21 @@ export function buildAndSignTx(args: {
   memo?: string;
 }): { hex: string; txid: string; feeSats: number; changeSats: number } {
   const { root, kind, inputs, outputs, changeAddress, feeSats, memo } = args;
+  // A stale closure must not sign after the wallet locked or switched.
+  assertLiveSigner(root);
+  // Every coin is checked against its key's script and, for legacy coins, its
+  // raw previous transaction, before anything is built.
+  const prevouts = verifyInputs(inputs, (u) => {
+    const node = root.derivePath(`${LTC_DERIVATION_PATHS[kind]}/${u.change}/${u.index}`);
+    const inputScript = kind === "bip84" ? "p2wpkh" : kind === "bip49" ? "p2sh-p2wpkh" : "p2pkh";
+    return { kind: inputScript, script: scriptFor(inputScript, node.publicKey, LTC_NETWORK) };
+  });
   const totalIn = inputs.reduce((s, u) => s + u.value, 0);
   const totalOut = outputs.reduce((s, o) => s + o.valueSats, 0);
   const changeSats = totalIn - totalOut - feeSats;
   if (changeSats < 0) throw new Error("Insufficient funds for outputs + fee");
 
-  const psbt = new Psbt({ network: LTC_NETWORK });
+  const psbt = new Psbt({ network: LTC_NETWORK, maximumFeeRate: 10_000_000 });
 
   for (const u of inputs) {
     const base: Parameters<typeof psbt.addInput>[0] = { hash: u.txid, index: u.vout };
@@ -142,5 +158,7 @@ export function buildAndSignTx(args: {
 
   psbt.finalizeAllInputs();
   const tx = psbt.extractTransaction();
+  // The fee the signed bytes really pay must be the planned one and under the ceiling.
+  checkSignedFee(tx.toHex(), prevouts, feeSats, { maxFeeSats: LTC_MAX_FEE_SATS, maxRate: LTC_MAX_FEE_RATE });
   return { hex: tx.toHex(), txid: tx.getId(), feeSats, changeSats: Math.max(0, changeSats) };
 }

@@ -20,16 +20,19 @@ import {
   type UnlockedWallet,
   type WalletProfileSummary,
 } from "./storage";
-import { PROFILES_CHANGED_EVENT } from "@/lib/profiles";
+import { ACTIVE_PROFILE_KEY, PROFILE_LIST_KEY, PROFILES_CHANGED_EVENT, WALLET_ENVELOPE_BASE } from "@/lib/profiles";
 import type { DerivationKind } from "./network";
 import {
   AUTO_LOCK_MS,
+  bumpSessionGeneration,
   clearSession,
   getSessionPassword,
   loadSession,
   saveSession,
+  sessionGeneration,
   touchSession,
 } from "./session-cache";
+import { setLiveSigner } from "./live-signer";
 import { clearWalletTraces } from "@/lib/query-persist";
 
 
@@ -85,6 +88,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   }, [refreshProfiles]);
 
   const loadFromMemory = useCallback(async (w: UnlockedWallet) => {
+    // Everything below belongs to the session as it is now. If the wallet is
+    // locked, switched or erased while the seed is being derived, the result
+    // is discarded instead of being published over the newer state.
+    const generation = sessionGeneration();
+    const profileId = getActiveProfileId();
     // A seed wallet's primary TXC branch is always the registered SLIP-0044
     // legacy-address path. Older encrypted envelopes and cached sessions can
     // still carry the old app's bip44-legacy metadata, which made Settings
@@ -113,24 +121,32 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       nextSeed = await seedFromMnemonic(loadedWallet.mnemonic, loadedWallet.passphrase);
       nextRoot = rootFromSeed(nextSeed);
     }
+    if (sessionGeneration() !== generation || getActiveProfileId() !== profileId) {
+      nextSeed?.fill(0);
+      return;
+    }
+    setLiveSigner(nextRoot);
     flushSync(() => {
       setRoot(nextRoot);
       setSeed(nextSeed);
       setUnlocked(loadedWallet);
     });
-    await saveSession(loadedWallet);
+    await saveSession(loadedWallet, undefined, profileId);
     refreshProfiles();
   }, [refreshProfiles]);
 
 
   const unlock = useCallback(
     async (password: string) => {
-      const w = await unlockWallet(password);
+      const profileId = getActiveProfileId();
+      const w = await unlockWallet(password, profileId);
       if (!w) return false;
+      // A new session: anything still running for the previous one is stale.
+      bumpSessionGeneration();
       await loadFromMemory(w);
       // Keep the password for the life of the session so switching vaults
       // doesn't re-prompt (one password unlocks them all).
-      await saveSession(w, password);
+      await saveSession(w, password, profileId);
       return true;
     },
     [loadFromMemory],
@@ -142,8 +158,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       if (!pw) return false;
       const w = await unlockProfile(id, pw);
       if (!w) return false;
+      // The switch invalidates every operation captured against the old profile.
+      bumpSessionGeneration();
       await loadFromMemory(w);
-      await saveSession(w, pw);
+      await saveSession(w, pw, id);
       refreshProfiles();
       return true;
     },
@@ -159,6 +177,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
 
   const lock = useCallback(() => {
     clearSession();
+    setLiveSigner(null);
     setUnlocked(null);
     setRoot(null);
     clearSensitiveSeed();
@@ -168,6 +187,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     deleteWallet();
     clearSession();
     clearWalletTraces();
+    setLiveSigner(null);
     setUnlocked(null);
     setRoot(null);
     clearSensitiveSeed();
@@ -178,6 +198,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     eraseAllWalletsOnDevice();
     clearSession();
     clearWalletTraces();
+    setLiveSigner(null);
     setUnlocked(null);
     setRoot(null);
     clearSensitiveSeed();
@@ -218,6 +239,21 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     };
   }, [loadFromMemory]);
 
+  // Another tab or window changed which wallet is active, the wallet list, or
+  // a saved envelope: this tab's unlocked state may describe the wrong wallet,
+  // so it locks and invalidates everything in flight.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      const k = e.key;
+      if (k === null) return lock();
+      if (k === ACTIVE_PROFILE_KEY || k === PROFILE_LIST_KEY || k === WALLET_ENVELOPE_BASE || k.endsWith(`:${WALLET_ENVELOPE_BASE}`)) {
+        if (e.oldValue !== e.newValue) lock();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [lock]);
+
   // Sliding auto-lock on activity + immediate lock on backgrounding.
   useEffect(() => {
     if (!unlocked) return;
@@ -234,22 +270,33 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     // grace window prevents an accidental home-swipe from wiping state.
     const BACKGROUND_GRACE_MS = 15_000;
     let bgTimer: ReturnType<typeof setTimeout> | null = null;
+    let hiddenAt: number | null = null;
     const armBackgroundLock = () => {
       if (bgTimer) clearTimeout(bgTimer);
+      hiddenAt = Date.now();
       bgTimer = setTimeout(() => lock(), BACKGROUND_GRACE_MS);
     };
-    const cancelBackgroundLock = () => {
+    // Timers do not run while a phone sleeps, so the wall clock decides on
+    // resume: away longer than the grace (or the inactivity limit) locks now.
+    const resume = (): boolean => {
+      const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
       if (bgTimer) {
         clearTimeout(bgTimer);
         bgTimer = null;
       }
+      hiddenAt = null;
+      if (away > BACKGROUND_GRACE_MS) {
+        lock();
+        return false;
+      }
+      return true;
+    };
+    const cancelBackgroundLock = () => {
+      resume();
     };
     const onVisibility = () => {
       if (document.hidden) armBackgroundLock();
-      else {
-        cancelBackgroundLock();
-        onActivity();
-      }
+      else if (resume()) onActivity();
     };
 
     scheduleLock();
@@ -268,8 +315,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         const { App } = await import("@capacitor/app");
         const sub = await App.addListener("appStateChange", ({ isActive }) => {
           if (isActive) {
-            cancelBackgroundLock();
-            onActivity();
+            if (resume()) onActivity();
           } else {
             armBackgroundLock();
           }

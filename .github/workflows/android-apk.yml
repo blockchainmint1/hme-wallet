@@ -53,6 +53,17 @@ jobs:
       - name: Install web deps
         run: bun install --frozen-lockfile
 
+      # The APK is a signing surface. Nothing is packaged unless the same
+      # checks a developer runs locally pass here.
+      - name: Type-check
+        run: bun run typecheck
+
+      - name: Unit tests
+        run: bun run test
+
+      - name: Lint (changed rules only; formatting is advisory)
+        run: bun run lint:ci
+
       - name: Build web app
         run: bun run build
 

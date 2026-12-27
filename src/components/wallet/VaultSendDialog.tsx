@@ -81,6 +81,10 @@ type Step =
       payload: string;
       expected: { address: string; valueSats: number }[];
       tsdIntent?: VaultTsdIntent;
+      /** Planned fee for a UTXO payment; the signed transaction must pay exactly this. */
+      feeSats?: number;
+      /** Coins the PSBT spends, with the address each belongs to, for a fresh spent check. */
+      inputs?: { txid: string; vout: number; address: string }[];
     }
   | { name: "done"; txid: string };
 
@@ -106,7 +110,10 @@ export function VaultSendDialog({
   const fetchProperties = useServerFn(getTxcTokenProperties);
   const [profileId] = useState(getActiveProfileId);
   const [pairingIdentity] = useState(() => JSON.stringify(pairing));
-  async function assertTsdSession() {
+  // Every Vault path (coins, EVM, TSD) re-checks that the same Vault profile
+  // and pairing are still open before the device is asked to sign and again
+  // before anything is broadcast (HME-CORE-011).
+  async function assertVaultSession() {
     const session = await loadSession();
     if (
       !session ||
@@ -114,7 +121,20 @@ export function VaultSendDialog({
       getActiveProfileId() !== profileId ||
       JSON.stringify(loadPairing(profileId)) !== pairingIdentity
     )
-      throw new Error("Wallet locked or changed. Reopen the TSD transfer from the intended Vault.");
+      throw new Error("Wallet locked or changed. Reopen this transfer from the intended Vault.");
+  }
+  const assertTsdSession = assertVaultSession;
+  /** Every coin the reviewed PSBT spends must still be unspent at the address it came from. */
+  async function assertInputsStillUnspent(inputs: { txid: string; vout: number; address: string }[]) {
+    const io = chainIo(chain as VaultUtxoChain);
+    const byAddress = new Map<string, typeof inputs>();
+    for (const i of inputs) byAddress.set(i.address, [...(byAddress.get(i.address) ?? []), i]);
+    for (const [address, list] of byAddress) {
+      const live = await io.utxos(address);
+      for (const i of list)
+        if (!live.some((u) => u.txid === i.txid && u.vout === i.vout))
+          throw new Error("A coin in this payment was already spent. Prepare the payment again.");
+    }
   }
   const [step, setStep] = useState<Step>({ name: "form" });
   const [to, setTo] = useState(initialTo);
@@ -208,10 +228,13 @@ export function VaultSendDialog({
       changePurpose: activePurpose ?? 44,
       changeIndex: nextVaultChangeIndex(activeScan),
     });
+    await assertVaultSession();
     setStep({
       name: "show",
       payload: built.psbtBase64,
       expected: [{ address: to.trim(), valueSats: sats }],
+      feeSats: built.feeSats,
+      inputs: picked.map((u) => ({ txid: u.txid, vout: u.vout, address: u.address })),
     });
   }
 
@@ -219,6 +242,7 @@ export function VaultSendDialog({
     if (!/^0x[0-9a-fA-F]{40}$/.test(to.trim()))
       throw new Error("Enter a valid 0x recipient address.");
     const json = await prepareVaultEvmSend(pairing, evmChain, to.trim() as `0x${string}`, amount);
+    await assertVaultSession();
     setStep({ name: "show", payload: json, expected: [] });
   }
 
@@ -295,7 +319,11 @@ export function VaultSendDialog({
           const hex = full.trim();
           if (!/^0x[0-9a-fA-F]+$/.test(hex))
             throw new Error("That QR code didn't contain a signed transaction.");
-          await verifyVaultEvmSend(hex as `0x${string}`, JSON.parse(step.payload) as EvmIntent);
+          const intent = JSON.parse(step.payload) as EvmIntent;
+          await verifyVaultEvmSend(hex as `0x${string}`, intent);
+          await assertVaultSession();
+          if (intent.chainId !== EVM_CHAINS[evmChain].viemChain.id)
+            throw new Error("The signed transaction is for a different network than the one selected.");
           const pub = evmClient(evmChain);
           const hash = await pub.sendRawTransaction({
             serializedTransaction: hex as `0x${string}`,
@@ -304,9 +332,15 @@ export function VaultSendDialog({
         } else {
           const txid = step.tsdIntent
             ? verifyVaultTsdSigned(full, step.payload)
-            : verifySignedAgainstPsbt(full, step.payload);
+            : verifySignedAgainstPsbt(full, step.payload, "payment", step.feeSats);
           verifySignedTx(full, chain as VaultUtxoChain, step.expected);
           const io = chainIo(chain as VaultUtxoChain);
+          if (!step.tsdIntent) {
+            await assertVaultSession();
+            if (!step.inputs?.length) throw new Error("The coins of this payment are not known. Prepare it again.");
+            await assertInputsStillUnspent(step.inputs);
+            await assertVaultSession();
+          }
           if (step.tsdIntent) {
             await assertTsdSession();
             const { Psbt } = await import("bitcoinjs-lib");

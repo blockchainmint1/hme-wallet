@@ -29,6 +29,7 @@ import { RecipientSafetyNotice, useRecipientSafety } from "@/components/wallet/R
 import { useWallet } from "@/lib/txc/wallet-context";
 import { deriveTronAccount, isValidTronAddress } from "@/lib/tron/address";
 import { TRC20_TOKENS, explorerTxUrl } from "@/lib/tron/network";
+import { assertSessionGeneration, sessionGeneration } from "@/lib/txc/session-cache";
 import {
   formatTokenAmount,
   formatTrx,
@@ -103,9 +104,12 @@ export function TronSend({ search = {}, backTo = "/wallet" }: { search?: { to?: 
     if (!account || !validTo || !hasAmount || overBalance || safety.blocked) return;
     setSending(true);
     try {
+      // The session that approved this send must still be the one signing it.
+      const generation = sessionGeneration();
+      const stillSame = () => assertSessionGeneration(generation);
       const id = token
-        ? await sendTrc20(account.privateKey, token, account.address, to.trim(), parsedAmount)
-        : await sendTrx(account.privateKey, account.address, to.trim(), Number(parsedAmount));
+        ? await sendTrc20(account.privateKey, token, account.address, to.trim(), parsedAmount, stillSame)
+        : await sendTrx(account.privateKey, account.address, to.trim(), Number(parsedAmount), stillSame);
       setTxid(id);
       toast.success(`Sent ${amount} ${asset}`);
       // Balances change immediately — drop the cached values.

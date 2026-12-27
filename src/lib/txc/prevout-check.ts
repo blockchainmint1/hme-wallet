@@ -90,6 +90,8 @@ export function assertSaneFee(args: {
   intendedFeeSats: number | bigint;
   maxFeeSats?: bigint;
   maxVsize?: number;
+  /** Fee-rate ceiling in sats per vbyte; defaults to the TXC ceiling. */
+  maxRate?: number;
 }): void {
   const { feeSats, vsize } = args;
   if (feeSats < 0n) throw new Error("The transaction would create money; refusing to send it.");
@@ -99,6 +101,6 @@ export function assertSaneFee(args: {
     throw new Error("The network fee for this transfer is unusually high, so nothing was sent.");
   if (vsize > (args.maxVsize ?? MAX_CARD_TX_VSIZE))
     throw new Error("This transfer is larger than the card code allows, so nothing was sent.");
-  if (vsize <= 0 || Number(feeSats) / vsize >= TXC_MAX_FEE_RATE)
-    throw new Error("The TXC network fee is unusually high right now, so nothing was sent.");
+  if (vsize <= 0 || Number(feeSats) / vsize >= (args.maxRate ?? TXC_MAX_FEE_RATE))
+    throw new Error("The network fee rate for this transfer is unusually high, so nothing was sent.");
 }
