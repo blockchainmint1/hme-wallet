@@ -43,6 +43,13 @@
       "when": 1798300000000,
       "tag": "0005_card_audit_remediation",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798400000000,
+      "tag": "0006_card_lifecycle_fence",
+      "breakpoints": true
     }
   ]
 }

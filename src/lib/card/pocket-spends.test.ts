@@ -25,36 +25,86 @@ describe("what the service remembers about a pocket's coins", () => {
     expect(e.spent).toEqual([`${PREV}:0`]);
     expect(e.made).toEqual([{ txid: tx.getId(), vout: 1, value: 80_000, hex: tx.toHex() }]);
   });
-  it("excludes the coin a payment just spent and adds the change it made, across restarts, until the TTL", async () => {
+  it("holds the coins a payment is about to spend from the moment it is reserved, and knows its change once the network took it", async () => {
     let now = 1_000_000;
     const store = memorySpendStore();
     const ledger = createPocketSpends(store, () => now, 60_000);
     const tx = spend(PREV, 0, [[other, 10_000], [pocket, 80_000]]);
-    await ledger.note(pocket, tx.toHex());
-    const v = await ledger.view(pocket);
+    await ledger.reserve(pocket, tx.toHex());
+    // Reserved but not yet accepted: the coin is held, the change is not yet ours to spend.
+    let v = await ledger.view(pocket);
     expect(v.exclude).toEqual([`${PREV}:0`]);
+    expect(v.known).toEqual([]);
+    await ledger.submitted(tx.getId());
+    v = await ledger.view(pocket);
     expect(v.known).toEqual([{ txid: tx.getId(), vout: 1, value: 80_000, hex: tx.toHex() }]);
     // A second payment spending the remembered change: it is excluded in turn.
     const tx2 = spend(tx.getId(), 1, [[other, 10_000], [pocket, 60_000]]);
-    await ledger.note(pocket, tx2.toHex());
+    await ledger.reserve(pocket, tx2.toHex());
+    await ledger.submitted(tx2.getId());
     const v2 = await ledger.view(pocket);
     expect(v2.exclude).toEqual([`${PREV}:0`, `${tx.getId()}:1`]);
     expect(v2.known.map((k) => k.value)).toEqual([60_000]);
     // Another process (a fresh ledger over the same store) sees the same thing.
     const elsewhere = createPocketSpends(store, () => now, 60_000);
     expect((await elsewhere.view(pocket)).exclude).toEqual(v2.exclude);
-    // Everything is forgotten after the TTL.
+    // Accepted transactions are forgotten only after the keep window; age alone never releases a hold.
     now += 60_001;
-    expect(await ledger.view(pocket)).toEqual({ exclude: [], known: [] });
+    expect((await ledger.view(pocket)).exclude).toEqual(v2.exclude);
+    now += 5 * 60_000;
+    await ledger.reserve(pocket, spend("bb".repeat(32), 0, [[other, 1_000]]).toHex()); // reserve() purges old accepted rows
+    expect((await ledger.view(pocket)).exclude).toEqual([`${"bb".repeat(32)}:0`]);
   });
-  it("a store that cannot record the spend makes note() fail", async () => {
+  it("a store that cannot record the reservation makes reserve() fail, so nothing is submitted", async () => {
     const ledger = createPocketSpends({
       insert: async () => { throw new Error("db down"); },
       list: async () => [],
-      clear: async () => undefined,
+      setStatus: async () => undefined,
+      purge: async () => undefined,
     });
     const tx = spend(PREV, 0, [[other, 10_000]]);
-    await expect(ledger.note(pocket, tx.toHex())).rejects.toThrow("db down");
+    await expect(ledger.reserve(pocket, tx.toHex())).rejects.toThrow("db down");
+  });
+  it("a hold the network never answered is released only when the network proves it absent with its coins unspent", async () => {
+    let now = 1_000_000;
+    const verdicts: Record<string, "sent" | "not-sent" | "unknown"> = {};
+    const probed: string[] = [];
+    const store = memorySpendStore();
+    const ledger = createPocketSpends(store, () => now, 60_000, async (txid) => {
+      probed.push(txid);
+      return verdicts[txid] ?? "unknown";
+    });
+    const tx = spend(PREV, 0, [[other, 10_000], [pocket, 80_000]]);
+    await ledger.reserve(pocket, tx.toHex());
+    // Within the TTL nothing is asked of the network.
+    await ledger.view(pocket);
+    expect(probed).toEqual([]);
+    now += 60_001;
+    // Unknown: the hold stays.
+    expect((await ledger.view(pocket)).exclude).toEqual([`${PREV}:0`]);
+    expect(probed).toEqual([tx.getId()]);
+    // Seen on the network after all: the hold becomes an accepted transaction, its change known.
+    verdicts[tx.getId()] = "sent";
+    const v = await ledger.view(pocket);
+    expect(v.exclude).toEqual([`${PREV}:0`]);
+    expect(v.known.map((k) => k.value)).toEqual([80_000]);
+    expect(store.rows.find((r) => r.txid === tx.getId())?.status).toBe("sent");
+    // A different hold, proven absent: released, and its coin is free again.
+    const tx2 = spend("cc".repeat(32), 0, [[other, 5_000]]);
+    await ledger.reserve(pocket, tx2.toHex());
+    now += 60_001;
+    verdicts[tx2.getId()] = "not-sent";
+    expect((await ledger.view(pocket)).exclude).toEqual([`${PREV}:0`]);
+    expect(store.rows.find((r) => r.txid === tx2.getId())?.status).toBe("rejected");
+  });
+  it("release() frees exactly one hold and leaves the others standing", async () => {
+    const ledger = createPocketSpends(memorySpendStore());
+    const a = spend(PREV, 0, [[other, 1_000]]);
+    const b = spend("dd".repeat(32), 1, [[other, 1_000]]);
+    await ledger.reserve(pocket, a.toHex());
+    await ledger.reserve(pocket, b.toHex());
+    await ledger.release(a.getId());
+    expect((await ledger.view(pocket)).exclude).toEqual([`${"dd".repeat(32)}:1`]);
   });
   it("runs one job at a time per address, in order, and other addresses in parallel", async () => {
     const ledger = createPocketSpends(memorySpendStore());

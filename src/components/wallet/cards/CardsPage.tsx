@@ -15,6 +15,7 @@ import { QrScanButton } from "@/components/wallet/QrScanButton";
 import { nfcReadAvailable, readCardId } from "@/lib/native/nfc";
 import { bumpPocketIndex, cardPocket, nextPocketIndex, normalizeUid, returnAddress, signEnvelope } from "@/lib/card/client";
 import { approveCardAction, CHANGE_NOT_APPROVED } from "@/lib/card/approval";
+import { exclusively, linkLockKey } from "@/lib/card/exclusive";
 import { useCards } from "./use-cards";
 import { formatTokenAmount } from "@/lib/txc/tokens";
 
@@ -22,7 +23,7 @@ const DEFAULT_RULES = { perTapUsd: "100", dailyUsd: "500" };
 
 export function CardsPage() {
   const cards = useCards();
-  const { seed, data, balances, error, refresh, fns } = cards;
+  const { seed, wallet, data, balances, error, refresh, fns, sessionCheck } = cards;
   const [nfcOk, setNfcOk] = useState(false);
   const [iosBrowser, setIosBrowser] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -68,48 +69,60 @@ export function CardsPage() {
   }
 
   async function link() {
-    if (!seed || !data) return;
+    if (!seed || !data || !wallet) return;
     const id = normalizeUid(uid);
     if (id.length < 4) return toast.error("Card ID looks too short");
     if (!/^\d{4,8}$/.test(pin)) return toast.error("PIN must be 4–8 digits");
     const perTapUsd = Math.max(0, Number(rules.perTapUsd) || 0);
     const dailyUsd = Math.max(0, Number(rules.dailyUsd) || 0);
+    let assertSession: () => void;
+    try {
+      assertSession = sessionCheck();
+    } catch (e) {
+      return toast.error(e instanceof Error ? e.message : "Wallet locked");
+    }
     // Fingerprint / Face ID first, while the tap still counts as a gesture.
     if (!(await approveCardAction("Approve linking this card"))) return toast.error(CHANGE_NOT_APPROVED);
     setBusy(true);
     try {
-      // Never reuse a pocket whose key the service once held, on this or
-      // another device: the service checks the number is the owner's next one
-      // and refuses otherwise; then the list is refreshed and tried once more.
-      const attempt = async (used: number[]) => {
-        const index = Math.max(nextPocketIndex(), ...used.map((i) => i + 1), 0);
-        const pocket = cardPocket(seed, index);
-        await fns.link({
-          data: signEnvelope(seed, "link", {
-            uid: id,
-            label: label.trim() || `Card ${data.cards.length + 1}`,
-            pinRule: "always",
-            pin,
-            pinAboveUsd: 0,
-            perTapUsd,
-            dailyUsd,
-            pocketIndex: index,
-            pocketAddress: pocket.address,
-            pocketKeyHex: pocket.keyHex,
-            returnAddress: returnAddress(seed),
-          }),
-        });
-        return index;
-      };
-      let index: number;
-      try {
-        index = await attempt(data.usedIndices);
-      } catch (e) {
-        if (!(e instanceof Error && /try again/.test(e.message))) throw e;
-        const fresh = await fns.list({ data: signEnvelope(seed, "list", {}) });
-        index = await attempt(fresh.usedIndices);
-      }
-      bumpPocketIndex(index);
+      const out = await exclusively(linkLockKey(wallet), async () => {
+        assertSession();
+        // Never reuse a pocket whose key the service once held, on this or
+        // another device: the service checks the number is the owner's next one
+        // and refuses otherwise. On refusal the list is refreshed and the
+        // service's own next number is used, whatever this device remembered.
+        const attempt = async (index: number) => {
+          const pocket = cardPocket(seed, index);
+          assertSession();
+          await fns.link({
+            data: signEnvelope(seed, "link", {
+              uid: id,
+              label: label.trim() || `Card ${data.cards.length + 1}`,
+              pinRule: "always",
+              pin,
+              pinAboveUsd: 0,
+              perTapUsd,
+              dailyUsd,
+              pocketIndex: index,
+              pocketAddress: pocket.address,
+              pocketKeyHex: pocket.keyHex,
+              returnAddress: returnAddress(seed),
+            }),
+          });
+          return index;
+        };
+        const serverNext = (used: number[]) => (used.length ? Math.max(...used) + 1 : 0);
+        let index: number;
+        try {
+          index = await attempt(Math.max(nextPocketIndex(), serverNext(data.usedIndices)));
+        } catch (e) {
+          if (!(e instanceof Error && /try again/.test(e.message))) throw e;
+          const fresh = await fns.list({ data: signEnvelope(seed, "list", {}) });
+          index = await attempt(serverNext(fresh.usedIndices));
+        }
+        bumpPocketIndex(index);
+      });
+      if (out === "busy") return toast("Another window is linking a card. Try again in a moment.");
       setUid("");
       setLabel("");
       setPin("");
@@ -161,7 +174,7 @@ export function CardsPage() {
               <p className="truncate text-base font-semibold">{c.label}</p>
               <p className="font-mono text-xs text-muted-foreground">
                 {c.uidHint ? `…${c.uidHint} · ` : ""}
-                {c.status === "locked" ? "Locked" : c.enabled ? "On" : "Off"}
+                {c.status === "locked" ? "Locked" : c.removing ? "Being removed" : c.enabled ? "On" : "Off"}
               </p>
             </div>
             <p className="text-base font-semibold tabular-nums">

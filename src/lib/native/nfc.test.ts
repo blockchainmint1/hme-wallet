@@ -161,3 +161,25 @@ describe("reading a card ID in the Android app", () => {
     expect(aborted.length).toBe(1);
   });
 });
+
+describe("cancelling a native read before the scanner has started (audit HME-NFC-011)", () => {
+  it("a cancel while the listener is still registering ends the read without starting the scanner", async () => {
+    platform.native = true;
+    plugin.slowListener = true;
+    const ctrl = new AbortController();
+    const p = readCardId({ timeoutMs: 5000, signal: ctrl.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl.abort();
+    await expect(p).rejects.toThrow("cancelled");
+    plugin.releaseListener();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(plugin.started).toBe(0);
+  });
+  it("a read cancelled before it begins never asks the plugin to scan", async () => {
+    platform.native = true;
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await expect(readCardId({ timeoutMs: 5000, signal: ctrl.signal })).rejects.toThrow("cancelled");
+    expect(plugin.started).toBe(0);
+  });
+});

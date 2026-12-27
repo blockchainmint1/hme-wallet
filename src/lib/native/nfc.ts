@@ -67,11 +67,9 @@ export async function readCardId(options: ReadOptions | number = {}): Promise<st
 }
 
 async function readNative(timeoutMs: number, signal?: AbortSignal): Promise<string> {
-  const { CapacitorNfc } = await import("@capgo/capacitor-nfc");
-  const { status } = await CapacitorNfc.getStatus();
-  if (status === "NO_NFC") throw new Error("This phone has no NFC reader");
-  if (status === "NFC_DISABLED")
-    throw new Error("Turn on NFC in your phone settings, then try again");
+  // Leaving the page cancels the read at every step, including while the
+  // plugin is still loading or the listener is still registering; a late
+  // event from a cancelled read is dropped.
   let done = false;
   let settle: (r: { ok: true; id: string } | { ok: false; error: Error }) => void = () => {};
   const result = new Promise<{ ok: true; id: string } | { ok: false; error: Error }>((r) => (settle = r));
@@ -80,34 +78,54 @@ async function readNative(timeoutMs: number, signal?: AbortSignal): Promise<stri
     done = true;
     settle(r);
   };
-  // The listener is in place, and known to be, before the scanner starts:
-  // an early event can never be missed, and a listener that fails to register
-  // means no scan at all.
-  let handle: { remove: () => Promise<void> };
-  try {
-    handle = await CapacitorNfc.addListener("nfcEvent", (e) => {
-      const id = normalizeUid(toHex(e.tag?.id ?? []));
-      finish(id ? { ok: true, id } : { ok: false, error: new Error("Card has no readable ID") });
-    });
-  } catch (err) {
-    throw err instanceof Error ? err : new Error("Couldn't start NFC");
-  }
-  const timer = setTimeout(() => finish({ ok: false, error: new Error("No card detected") }), timeoutMs);
   const onAbort = () => finish({ ok: false, error: new Error("Reading cancelled") });
   signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => finish({ ok: false, error: new Error("No card detected") }), timeoutMs);
+  const cancelled = () => done;
+  /** The read was cancelled (or timed out) while a step was still awaited: report that, do nothing more. */
+  const bail = async (): Promise<never> => {
+    const r = await result;
+    throw r.ok ? new Error("Reading cancelled") : r.error;
+  };
+  /** Await a step, but let a cancel win the race: a step that never answers cannot hold the page. */
+  const step = <T,>(work: Promise<T>): Promise<T> => Promise.race([work, bail()]);
+  let handle: { remove: () => Promise<void> } | null = null;
+  let plugin: typeof import("@capgo/capacitor-nfc").CapacitorNfc | null = null;
   try {
-    if (signal?.aborted) onAbort();
-    else
-      await CapacitorNfc.startScanning({ invalidateAfterFirstRead: true, iosSessionType: "tag" }).catch((err) =>
+    const mod = await step(import("@capgo/capacitor-nfc"));
+    plugin = mod.CapacitorNfc;
+    if (cancelled()) await bail();
+    const { status } = await step(plugin.getStatus());
+    if (status === "NO_NFC") throw new Error("This phone has no NFC reader");
+    if (status === "NFC_DISABLED")
+      throw new Error("Turn on NFC in your phone settings, then try again");
+    if (cancelled()) await bail();
+    // The listener is in place, and known to be, before the scanner starts:
+    // an early event can never be missed, and a listener that fails to register
+    // means no scan at all.
+    try {
+      const registering = plugin.addListener("nfcEvent", (e) => {
+        const id = normalizeUid(toHex(e.tag?.id ?? []));
+        finish(id ? { ok: true, id } : { ok: false, error: new Error("Card has no readable ID") });
+      });
+      // A listener that registers after a cancel is removed as soon as it exists.
+      void registering.then((h) => { if (done && handle !== h) void h.remove().catch(() => {}); }, () => {});
+      handle = await step(registering);
+    } catch (err) {
+      throw err instanceof Error ? err : new Error("Couldn't start NFC");
+    }
+    if (!cancelled())
+      await plugin.startScanning({ invalidateAfterFirstRead: true, iosSessionType: "tag" }).catch((err) =>
         finish({ ok: false, error: err instanceof Error ? err : new Error("Couldn't start NFC") }),
       );
     const r = await result;
     if (r.ok) return r.id;
     throw r.error;
   } finally {
+    done = true;
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
-    await handle.remove().catch(() => {});
-    await CapacitorNfc.stopScanning().catch(() => {});
+    if (handle) await handle.remove().catch(() => {});
+    if (plugin) await plugin.stopScanning().catch(() => {});
   }
 }

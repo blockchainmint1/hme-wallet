@@ -12,10 +12,10 @@ import type { BIP32Interface } from "bip32";
 import type { AccountSnapshot, AccountUtxo } from "@/lib/txc/scan";
 import { buildAndSignTx, DUST_SATS } from "@/lib/txc/wallet";
 import { actualFee, assertSaneFee, verifyPrevout, type VerifiedPrevout } from "@/lib/txc/prevout-check";
-import { address as addressLib } from "bitcoinjs-lib";
+import { address as addressLib, Transaction } from "bitcoinjs-lib";
 import { TXC_NETWORK } from "@/lib/txc/network";
 import { txcVsizeFor } from "@/lib/txc/fees";
-import { broadcastTx } from "@/lib/txc/mempool";
+import { broadcastTx, getTxHexCached } from "@/lib/txc/mempool";
 import { DERIVATION_PATHS, scriptKindOf, type DerivationKind } from "@/lib/txc/network";
 import { filterReserved, reserveOutpoints } from "@/lib/txc/spent-outpoints";
 import { buildSimpleSendPayload } from "@/lib/txc/tokens";
@@ -73,6 +73,8 @@ export function planFunding(args: {
   const { snapshot, walletKind, pocket, tsdUnits, txcSats, feeRate } = args;
   const { outputs, opReturnData } = fundOutputs(pocket, tsdUnits, txcSats);
   const spendable = filterReserved(snapshot.utxos).sort((a, b) => b.value - a.value);
+  if (new Set(spendable.map((u) => `${u.txid}:${u.vout}`)).size !== spendable.length)
+    throw new Error("The wallet's coin list names a coin twice; refresh and try again.");
   let ordered = spendable;
   let changeAddress = snapshot.nextChangeAddress;
   if (tsdUnits > 0n) {
@@ -108,45 +110,98 @@ export function planFunding(args: {
 }
 
 /**
- * The fee a signed funding transaction really pays, from each coin's raw
- * previous transaction rather than the wallet scan's metadata. Legacy coins
- * carry that transaction; a segwit coin carries only its script and value,
- * which the shared builder already uses, so only legacy coins can be fully
- * verified here and a funding plan is refused if any coin cannot be.
+ * Each coin checked against its own raw previous transaction: id, output,
+ * script (the address the wallet scan says it belongs to) and value. A coin
+ * listed twice, or one without its transaction, refuses the lot.
  */
-export function verifyFundingFee(hex: string, inputs: readonly AccountUtxo[], intendedFeeSats: number): void {
-  const prevouts: VerifiedPrevout[] = inputs.map((u) => {
-    if (!u.nonWitnessUtxoHex)
-      throw new Error("A coin in this transfer cannot be verified against its transaction, so nothing was sent.");
+export function verifyPrevoutsOf(inputs: readonly AccountUtxo[]): VerifiedPrevout[] {
+  const seen = new Set<string>();
+  return inputs.map((u) => {
+    const key = `${u.txid}:${u.vout}`;
+    if (seen.has(key)) throw new Error("The same coin was listed twice, so nothing was sent.");
+    seen.add(key);
+    if (!u.nonWitnessUtxoHex) throw new Error("A coin in this transfer cannot be verified against its transaction, so nothing was sent.");
     return verifyPrevout(u.txid, u.vout, u.nonWitnessUtxoHex, {
       script: new Uint8Array(addressLib.toOutputScript(u.address, TXC_NETWORK)),
       value: u.value,
     });
   });
-  const real = actualFee(hex, prevouts);
+}
+
+/**
+ * Every coin a funding transaction would spend, verified before anything is
+ * signed. Coins the wallet scan carried no raw transaction for (witness
+ * coins) are fetched here, so legacy, witness and mixed wallets all get the
+ * same check. A coin whose transaction cannot be fetched refuses the plan.
+ */
+export async function verifyFundingInputs(
+  inputs: readonly AccountUtxo[],
+  fetchHex: (txid: string) => Promise<string> = getTxHexCached,
+): Promise<{ prevouts: VerifiedPrevout[]; inputs: AccountUtxo[] }> {
+  const filled: AccountUtxo[] = [];
+  for (const u of inputs) {
+    let hex = u.nonWitnessUtxoHex;
+    if (!hex) {
+      try {
+        hex = await fetchHex(u.txid);
+      } catch {
+        throw new Error("A coin in this transfer cannot be verified against its transaction, so nothing was sent.");
+      }
+    }
+    filled.push({ ...u, nonWitnessUtxoHex: hex });
+  }
+  return { prevouts: verifyPrevoutsOf(filled), inputs: filled };
+}
+
+/**
+ * The fee a signed funding transaction really pays, from the verified
+ * previous outputs rather than the wallet scan's metadata, must be the one
+ * the builder reported, and within the card ceilings.
+ */
+export function verifyFundingFee(hex: string, inputs: readonly AccountUtxo[], intendedFeeSats: number): void {
+  const real = actualFee(hex, verifyPrevoutsOf(inputs));
   assertSaneFee({ feeSats: real.feeSats, vsize: real.vsize, intendedFeeSats });
 }
 
-/** Sign and broadcast a plan. Returns the txid. */
+/**
+ * Verify, sign and broadcast a plan. Every coin is checked before the key is
+ * touched; the signed bytes are checked again before they leave. Returns the
+ * txid and the fee actually paid (the shared builder may add dust change to
+ * the fee, so this can be a little more than the plan).
+ */
 export async function sendFunding(
   plan: FundPlan,
   root: BIP32Interface,
   walletKind: DerivationKind,
   changeIndex: number,
+  io: { fetchHex?: (txid: string) => Promise<string>; broadcast?: (hex: string) => Promise<string>; beforeSign?: () => void } = {},
 ): Promise<{ txid: string; feeSats: number }> {
+  const { inputs } = await verifyFundingInputs(plan.inputs, io.fetchHex);
+  io.beforeSign?.();
   const built = buildAndSignTx({
     root,
     kind: walletKind,
-    inputs: plan.inputs,
+    inputs,
     outputs: plan.outputs,
     changeAddress: plan.changeAddress,
     changeIndex,
     feeSats: plan.feeSats,
     opReturnData: plan.opReturnData,
   });
-  // The shared builder may add dust change to the fee; what it reports is what must be paid, and no more.
-  verifyFundingFee(built.hex, plan.inputs, built.feeSats);
-  const txid = await broadcastTx(built.hex);
+  // What the builder reports is what must be paid, and no more.
+  verifyFundingFee(built.hex, inputs, built.feeSats);
+  // The transaction must pay exactly the planned outputs and nothing else but change.
+  const tx = Transaction.fromHex(built.hex);
+  const paid = tx.outs.filter((o) => o.value > 0n).map((o) => ({ script: Buffer.from(o.script).toString("hex"), value: Number(o.value) }));
+  for (const o of plan.outputs) {
+    const script = Buffer.from(addressLib.toOutputScript(o.address, TXC_NETWORK)).toString("hex");
+    const i = paid.findIndex((x) => x.script === script && x.value === o.valueSats);
+    if (i < 0) throw new Error("The signed transfer does not pay what was planned, so nothing was sent.");
+    paid.splice(i, 1);
+  }
+  const changeScript = Buffer.from(addressLib.toOutputScript(plan.changeAddress, TXC_NETWORK)).toString("hex");
+  if (paid.some((x) => x.script !== changeScript)) throw new Error("The signed transfer pays an address that was not planned, so nothing was sent.");
+  const txid = await (io.broadcast ?? broadcastTx)(built.hex);
   reserveOutpoints(plan.inputs.map((u) => ({ txid: u.txid, vout: u.vout })));
   return { txid, feeSats: built.feeSats };
 }

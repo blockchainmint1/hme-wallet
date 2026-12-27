@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { QrCode } from "@/components/wallet/QrCode";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cardPocketPath, signEnvelope } from "@/lib/card/client";
+import { cardLockKey, exclusively } from "@/lib/card/exclusive";
 import { approveCardAction, CHANGE_NOT_APPROVED, PAYMENT_NOT_APPROVED } from "@/lib/card/approval";
 import { AlertTriangle } from "lucide-react";
 import { planFunding, sendFunding } from "@/lib/card/fund";
@@ -41,25 +42,14 @@ import { useTxcTokenPerAddress } from "@/hooks/use-txc-token-balances";
 import { TSD_PROPERTY_ID } from "@/lib/cashout/tsd";
 import { friendlyBroadcastError } from "@/lib/broadcast-error";
 import { LimitsEditor } from "./LimitsEditor";
-import { useCards, verifiedPocket, verifiedPocketAddress, type CardRow } from "./use-cards";
+import { useCards, verifiedPocket, type CardRow } from "./use-cards";
 
 /** Enough TXC to pay for moving stuck TSD at any fee level; the unused part comes back with it. */
 const FEE_TOP_UP_TXC = "0.01";
 
-/**
- * One card action at a time across every tab and window of this wallet on
- * this device, so two pages can never sign for the same pocket at once.
- * Browsers without Web Locks (none that run this app) simply run it.
- */
-async function exclusively<T>(key: string, fn: () => Promise<T>): Promise<T | "busy"> {
-  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  if (!locks) return fn();
-  return locks.request(key, { ifAvailable: true }, async (lock) => (lock ? fn() : "busy"));
-}
-
 export function CardDetail({ cardId }: { cardId: string }) {
   const api = useCards();
-  const { seed, root, unlocked, data, balances, mismatches, refresh, removal, fns, account } = api;
+  const { seed, root, unlocked, data, balances, mismatches, refresh, removal, fns, account, sessionCheck } = api;
   const qc = useQueryClient();
   const perAddr = useTxcTokenPerAddress();
   const card = data?.cards.find((c) => c.id === cardId) ?? null;
@@ -101,7 +91,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
       workingRef.current = true;
       setWorking(true);
       try {
-        const out = await exclusively(`hme:card:${card.id}`, () => run(removal, pocketOf(card)));
+        const out = await exclusively(cardLockKey(card.id), () => run(removal, pocketOf(card)));
         if (out === "busy") {
           toast("Another window is working on this card. Try again in a moment.");
           return null;
@@ -126,7 +116,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
     if (!removal || !card || workingRef.current) return;
     try {
       if (!removal.store.tracked().includes(card.id)) return;
-      const out = await exclusively(`hme:card:${card.id}`, () => reconcile(removal, pocketOf(card)));
+      const out = await exclusively(cardLockKey(card.id), () => reconcile(removal, pocketOf(card)));
       if (out === "busy") return;
       setFlow(out);
       if (out.kind === "removed") {
@@ -149,12 +139,30 @@ export function CardDetail({ cardId }: { cardId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card?.id, removal]);
 
+  /**
+   * A settings change. Every change starts from the verified card context:
+   * a card whose record does not match this wallet may only be turned off.
+   * Runs under the card's lock with a session check after the owner's approval.
+   */
   async function change(patch: Record<string, unknown>, key: string, ok?: string, needsApproval = true) {
     if (!seed || !card) return;
+    const onlyOff = Object.keys(patch).length === 1 && patch["enabled"] === false;
+    if (mismatch && !onlyOff) return toast.error(`This card's record does not match your wallet. ${mismatch} Only turning it off is allowed.`);
+    let assertSession: () => void;
+    try {
+      assertSession = sessionCheck();
+      if (!onlyOff) verifiedPocket(seed, card);
+    } catch (e) {
+      return toast.error(e instanceof Error ? e.message : "This card cannot be changed from here");
+    }
     if (needsApproval && !(await approveCardAction("Approve this card change"))) return toast.error(CHANGE_NOT_APPROVED);
     setBusy(key);
     try {
-      await fns.update({ data: signEnvelope(seed, "update", { cardId: card.id, ...patch }) });
+      const out = await exclusively(cardLockKey(card.id), async () => {
+        assertSession();
+        await fns.update({ data: signEnvelope(seed, "update", { cardId: card.id, ...patch }) });
+      });
+      if (out === "busy") return toast("Another window is working on this card. Try again in a moment.");
       if (ok) toast.success(ok);
       await refresh();
     } catch (e) {
@@ -175,6 +183,15 @@ export function CardDetail({ cardId }: { cardId: string }) {
       return toast.error(e instanceof Error ? e.message : "Enter an amount");
     }
     if (tsdUnits <= 0n && txcSats <= 0) return toast.error("Enter an amount");
+    // The verified card context first: pocket AND return address must be this wallet's.
+    let ctx: PocketCard;
+    let assertSession: () => void;
+    try {
+      ctx = verifiedPocket(seed, card);
+      assertSession = sessionCheck();
+    } catch (e) {
+      return toast.error(e instanceof Error ? e.message : "This card cannot be loaded from here");
+    }
     if (!(await approveCardAction("Approve loading this card"))) return toast.error(PAYMENT_NOT_APPROVED);
     const what = [tsdUnits > 0n ? `${formatTokenAmount(tsdUnits, true)} TSD` : "", txcSats > 0 ? `${formatTxc(txcSats)} TXC` : ""]
       .filter(Boolean)
@@ -182,24 +199,27 @@ export function CardDetail({ cardId }: { cardId: string }) {
     if (!window.confirm(`Send ${what} from your wallet to “${card.label}”?`)) return;
     setBusy("fund");
     try {
-      // Pay only the pocket this wallet derives for the card; the server's copy must agree.
-      const pocket = verifiedPocketAddress(seed, card);
-      const own = [...account.data.external, ...account.data.internal].map((d) => d.address);
-      const [tsdPerAddr, fees] = await Promise.all([
-        tsdUnits > 0n ? perAddr({ data: { addresses: own, propertyIds: [TSD_PROPERTY_ID] } }) : null,
-        getFeeEstimates().catch(() => null),
-      ]);
-      const plan = planFunding({
-        snapshot: account.data,
-        walletKind: unlocked.kind,
-        perAddr: tsdPerAddr,
-        pocket,
-        tsdUnits,
-        txcSats,
-        feeRate: txcFeeRate(fees),
+      const out = await exclusively(cardLockKey(card.id), async () => {
+        assertSession();
+        const own = [...account.data!.external, ...account.data!.internal].map((d) => d.address);
+        const [tsdPerAddr, fees] = await Promise.all([
+          tsdUnits > 0n ? perAddr({ data: { addresses: own, propertyIds: [TSD_PROPERTY_ID] } }) : null,
+          getFeeEstimates().catch(() => null),
+        ]);
+        const plan = planFunding({
+          snapshot: account.data!,
+          walletKind: unlocked.kind,
+          perAddr: tsdPerAddr,
+          pocket: ctx.address,
+          tsdUnits,
+          txcSats,
+          feeRate: txcFeeRate(fees),
+        });
+        // Coins verified, then the session checked once more, then signed.
+        return sendFunding(plan, root, unlocked.kind, account.data!.nextChangeIndex, { beforeSign: assertSession });
       });
-      const { txid } = await sendFunding(plan, root, unlocked.kind, account.data.nextChangeIndex);
-      toast.success(`${what} sent to ${card.label}. Fee ${formatTxc(plan.feeSats)} TXC. ${txid.slice(0, 10)}…`);
+      if (out === "busy") return toast("Another window is working on this card. Try again in a moment.");
+      toast.success(`${what} sent to ${card.label}. Network fee ${formatTxc(out.feeSats)} TXC. ${out.txid.slice(0, 10)}…`);
       setFundOpen(false);
       void qc.invalidateQueries({ queryKey: ["account"] });
       void qc.invalidateQueries({ queryKey: ["txs"] });
@@ -262,13 +282,17 @@ export function CardDetail({ cardId }: { cardId: string }) {
     }
   }
 
-  function keep() {
+  async function keep() {
     if (!removal || !card) return;
-    keepCard(removal, pocketOf(card));
-    const p = removal.store.get(card.id);
-    setFlow(p ? { kind: "waiting", transfer: p } : { kind: "idle" });
-    if (p) void checkNow();
+    const out = await act(async (deps, c) => {
+      await keepCard(deps, c);
+      const p = deps.store.get(c.id);
+      return p ? { kind: "waiting", transfer: p } : { kind: "idle" };
+    }, "Couldn't keep the card");
+    if (!out) return;
+    if (out.kind === "waiting") void checkNow();
     toast("Card kept. It is still turned off; switch it on when you want to use it.");
+    await refresh();
   }
 
   async function removeAnyway() {
@@ -293,8 +317,18 @@ export function CardDetail({ cardId }: { cardId: string }) {
     await refresh();
   }
 
+  const programCancel = useRef<AbortController | null>(null);
+  useEffect(() => () => programCancel.current?.abort(), []);
+
   async function program() {
     if (!seed || !card || programStage) return;
+    let assertSession: () => void;
+    try {
+      verifiedPocket(seed, card);
+      assertSession = sessionCheck();
+    } catch (e) {
+      return toast.error(e instanceof Error ? e.message : "This card cannot be programmed from here");
+    }
     if (!(await approveCardAction("Approve programming this card"))) return toast.error(CHANGE_NOT_APPROVED);
     if (
       !window.confirm(
@@ -303,20 +337,33 @@ export function CardDetail({ cardId }: { cardId: string }) {
     )
       return;
     setProgrammed(false);
+    const cancel = new AbortController();
+    programCancel.current = cancel;
     try {
+      assertSession();
       await programCardRouting(
         card.id,
-        async (uid) => (await fns.check({ data: signEnvelope(seed, "check", { cardId: card.id, uid }) })).matches,
+        async (uid) => {
+          // The server is asked with a fresh signature; the session must still be ours when it answers.
+          assertSession();
+          const ok = (await fns.check({ data: signEnvelope(seed, "check", { cardId: card.id, uid }) })).matches;
+          assertSession();
+          return ok;
+        },
         (stage) =>
           setProgramStage(
             stage === "read" ? "Hold this card to your phone…" : stage === "write" ? "Writing — keep the same card against your phone…" : "Lift the card, then tap the same card again to verify…",
           ),
+        undefined,
+        undefined,
+        cancel.signal,
       );
       setProgrammed(true);
       toast.success("Card address written and verified");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Couldn't program this card");
     } finally {
+      if (programCancel.current === cancel) programCancel.current = null;
       setProgramStage(null);
     }
   }
@@ -352,6 +399,8 @@ export function CardDetail({ cardId }: { cardId: string }) {
   } catch (e) {
     storeProblem = e instanceof Error ? e.message : "This device's card records can't be read";
   }
+  // The service holds the removal lock (taken here or on another of this wallet's devices).
+  const lockedElsewhere = card.removing && !removing;
   const locked = card.status === "locked";
   const blocked = !!mismatch || !!storeProblem;
   const verifiedAddress = mismatch ? null : card.pocketAddress;
@@ -374,7 +423,7 @@ export function CardDetail({ cardId }: { cardId: string }) {
               {card.enabled ? "On" : "Off"}
               <Switch
                 checked={card.enabled}
-                disabled={removing || busy === "enabled"}
+                disabled={removing || !!card.removing || busy === "enabled"}
                 aria-label="Card on or off"
                 onCheckedChange={(v) => change({ enabled: v }, "enabled", v ? "Card turned on" : "Card turned off", v)}
               />
@@ -393,6 +442,15 @@ export function CardDetail({ cardId }: { cardId: string }) {
             <div role="alert" className="flex gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-xs">
               <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
               <p>{storeProblem}</p>
+            </div>
+          )}
+          {lockedElsewhere && (
+            <div role="status" className="flex gap-2 rounded-md border border-border bg-muted p-3 text-xs">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <p>
+                This card is being removed from another of your devices. It stays off and cannot be turned on; finish the
+                removal there, or press Lost / Remove here to take it over.
+              </p>
             </div>
           )}
           <div className="flex gap-8">

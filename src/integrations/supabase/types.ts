@@ -180,6 +180,10 @@ export type Database = {
           tsd_valid: boolean | null
           txid: string | null
           usd: number
+          attempt_token: string | null
+          invoice_nonce: string | null
+          lifecycle_version: number | null
+          tsd_verdict_at: string | null
         }
         Insert: {
           amount_units: number
@@ -197,6 +201,10 @@ export type Database = {
           tsd_valid?: boolean | null
           txid?: string | null
           usd: number
+          attempt_token?: string | null
+          invoice_nonce?: string | null
+          lifecycle_version?: number | null
+          tsd_verdict_at?: string | null
         }
         Update: {
           amount_units?: number
@@ -214,6 +222,10 @@ export type Database = {
           tsd_valid?: boolean | null
           txid?: string | null
           usd?: number
+          attempt_token?: string | null
+          invoice_nonce?: string | null
+          lifecycle_version?: number | null
+          tsd_verdict_at?: string | null
         }
         Relationships: [
           {
@@ -248,6 +260,8 @@ export type Database = {
           uid_hint: string | null
           updated_at: string
           wrong_pins: number
+          lifecycle_version: number
+          removing_since: string | null
         }
         Insert: {
           approver_chat_ids?: number[]
@@ -271,6 +285,8 @@ export type Database = {
           uid_hint?: string | null
           updated_at?: string
           wrong_pins?: number
+          lifecycle_version?: number
+          removing_since?: string | null
         }
         Update: {
           approver_chat_ids?: number[]
@@ -294,6 +310,8 @@ export type Database = {
           uid_hint?: string | null
           updated_at?: string
           wrong_pins?: number
+          lifecycle_version?: number
+          removing_since?: string | null
         }
         Relationships: []
       }
@@ -325,6 +343,9 @@ export type Database = {
           to_address: string
           tsd_units: number
           txid: string
+          inputs: string[]
+          note: string | null
+          resolved_at: string | null
         }
         Insert: {
           card_id: string
@@ -335,6 +356,9 @@ export type Database = {
           to_address: string
           tsd_units: number
           txid: string
+          inputs?: string[]
+          note?: string | null
+          resolved_at?: string | null
         }
         Update: {
           card_id?: string
@@ -345,6 +369,9 @@ export type Database = {
           to_address?: string
           tsd_units?: number
           txid?: string
+          inputs?: string[]
+          note?: string | null
+          resolved_at?: string | null
         }
         Relationships: []
       }
@@ -354,18 +381,27 @@ export type Database = {
           hex: string
           pocket_address: string
           txid: string
+          inputs: string[]
+          resolved_at: string | null
+          status: string
         }
         Insert: {
           created_at?: string
           hex: string
           pocket_address: string
           txid: string
+          inputs?: string[]
+          resolved_at?: string | null
+          status?: string
         }
         Update: {
           created_at?: string
           hex?: string
           pocket_address?: string
           txid?: string
+          inputs?: string[]
+          resolved_at?: string | null
+          status?: string
         }
         Relationships: []
       }
@@ -378,13 +414,37 @@ export type Database = {
         Args: { p_card_id: string; p_hash: string }
         Returns: string
       }
-      card_claim_payment: {
-        Args: { p_payment_id: string }
+      card_approve_payment: {
+        Args: { p_payment_id: string; p_chat_id: number; p_ttl_seconds: number }
         Returns: string
       }
-      card_kill: {
+      card_begin_removal: {
         Args: { p_card_id: string; p_owner: string }
+        Returns: Json
+      }
+      card_claim_payment: {
+        Args: { p_payment_id: string }
+        Returns: Json
+      }
+      card_decline_payment: {
+        Args: { p_payment_id: string; p_chat_id: number }
+        Returns: string
+      }
+      card_keep: {
+        Args: { p_card_id: string; p_owner: string }
+        Returns: Json
+      }
+      card_kill: {
+        Args: { p_card_id: string; p_owner: string; p_pocket_account: number; p_pocket_address: string; p_return_address: string }
         Returns: boolean
+      }
+      card_link_approver: {
+        Args: { p_code: string; p_chat_id: number }
+        Returns: Json
+      }
+      card_set_enabled: {
+        Args: { p_card_id: string; p_owner: string; p_enabled: boolean }
+        Returns: Json
       }
       card_link: {
         Args: {

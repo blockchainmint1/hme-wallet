@@ -1,6 +1,6 @@
 /**
  * Tap-card service (server side). We are the card service: the backend holds
- * ONLY the card pocket's key (its own branch, m/44'/696969'/1201'+), encrypted
+ * ONLY the card pocket's key (its own branch, m/44'/696969'/1107'/0/N), encrypted
  * with CARD_KEY_ENC. It pays NectarPay invoices in TSD, nothing else, and only
  * after the limit / PIN / daily-cap / Telegram checks pass.
  */
@@ -214,11 +214,17 @@ async function pocketCoins(
   const ledger = await pocketSpendsLedger();
   const view = await ledger.view(address);
   const gone = new Set(view.exclude);
-  const seen = (await utxos(address)).filter((u) => !gone.has(`${u.txid}:${u.vout}`));
+  const ours = new Set(view.known.map((k) => `${k.txid}:${k.vout}`));
+  // Unconfirmed coins the explorer lists are spendable only when this service
+  // made them (change from a payment the network accepted); anything else
+  // unconfirmed is someone else's transaction and waits for a block.
+  const seen = (await utxos(address)).filter(
+    (u) => !gone.has(`${u.txid}:${u.vout}`) && (u.confirmed || ours.has(`${u.txid}:${u.vout}`)),
+  );
   const known: KnownCoin[] = view.known.filter(
     (k) => !seen.some((u) => u.txid === k.txid && u.vout === k.vout),
   );
-  const hexes = new Map(known.map((k) => [k.txid, k.hex]));
+  const hexes = new Map(view.known.map((k) => [k.txid, k.hex]));
   return {
     list: [...seen, ...known.map(({ txid, vout, value }) => ({ txid, vout, value, confirmed: false }))],
     hexOf: async (txid) => hexes.get(txid) ?? txHex(txid),
@@ -271,30 +277,62 @@ export function decimalToUnits(s: string | number): bigint {
   return BigInt(w ?? "0") * 100_000_000n + BigInt((f + "00000000").slice(0, 8));
 }
 
+export type PocketTsd = {
+  /** Spendable now. */
+  available: bigint;
+  /** Held by the token layer (a pending trade or send): not spendable, still the owner's. */
+  reserved: bigint;
+};
+
 /**
- * The pocket's TSD, available plus reserved, straight from the node. Throws
- * when the node cannot answer: an unknown balance is never treated as zero,
- * because a TXC-only sweep of a pocket that still holds TSD would strand it.
- * An address the node has never seen holds nothing.
+ * The pocket's TSD straight from the node, available and reserved kept apart.
+ * Throws when the node cannot answer or answers in an unexpected shape: an
+ * unknown balance is never treated as zero, because a TXC-only sweep of a
+ * pocket that still holds TSD would strand it. An address the node has never
+ * seen holds nothing.
  */
-export async function tsdBalanceUnits(address: string): Promise<bigint> {
+export async function tsdPocketBalance(address: string): Promise<PocketTsd> {
+  let r: { balance?: unknown; reserved?: unknown };
   try {
-    const r = await rpc<{ balance: string; reserved?: string }>("omni_getbalance", [address, TSD_PROPERTY_ID]);
-    return decimalToUnits(r.balance) + decimalToUnits(r.reserved ?? "0");
+    r = await rpc<{ balance?: unknown; reserved?: unknown }>("omni_getbalance", [address, TSD_PROPERTY_ID]);
   } catch (e) {
-    if (/address not found|does not exist|invalid address/i.test((e as Error).message ?? "")) return 0n;
+    if (/address not found|does not exist|invalid address/i.test((e as Error).message ?? "")) return { available: 0n, reserved: 0n };
     throw new Error("Couldn't read the card's TSD balance — try again in a moment");
+  }
+  if (!r || typeof r !== "object" || typeof r.balance !== "string" || (r.reserved !== undefined && typeof r.reserved !== "string"))
+    throw new Error("Couldn't read the card's TSD balance — the node answered in an unexpected form");
+  try {
+    return { available: decimalToUnits(r.balance), reserved: decimalToUnits(r.reserved ?? "0") };
+  } catch {
+    throw new Error("Couldn't read the card's TSD balance — the node answered in an unexpected form");
   }
 }
 
-/** The token layer's verdict on a transaction, once it is in a block. */
-export async function omniVerdict(
-  txid: string,
-): Promise<{ confirmed: boolean; valid: boolean | null; reason?: string; referenceaddress?: string; amount?: string; propertyid?: number }> {
+/** Available plus reserved: everything the pocket owns. Kept for callers that only size a pocket. */
+export async function tsdBalanceUnits(address: string): Promise<bigint> {
+  const b = await tsdPocketBalance(address);
+  return b.available + b.reserved;
+}
+
+export type OmniVerdict = {
+  confirmed: boolean;
+  valid: boolean | null;
+  reason?: string;
+  txid?: string;
+  sendingaddress?: string;
+  referenceaddress?: string;
+  amount?: string;
+  propertyid?: number;
+};
+
+/** The token layer's verdict on a transaction, once it is in a block, with what it says the transfer was. */
+export async function omniVerdict(txid: string): Promise<OmniVerdict> {
   const tx = await rpc<{
+    txid?: string;
     confirmations?: number;
     valid?: boolean;
     invalidreason?: string;
+    sendingaddress?: string;
     referenceaddress?: string;
     amount?: string;
     propertyid?: number;
@@ -304,6 +342,8 @@ export async function omniVerdict(
     confirmed,
     valid: confirmed && typeof tx.valid === "boolean" ? tx.valid : null,
     reason: tx.invalidreason,
+    txid: tx.txid,
+    sendingaddress: tx.sendingaddress,
     referenceaddress: tx.referenceaddress,
     amount: tx.amount,
     propertyid: tx.propertyid,
@@ -351,11 +391,18 @@ export type PocketSendOptions = {
   beforeBroadcast?: (txid: string, inputs: string[], hex: string) => Promise<void>;
 };
 
+export type PocketSendResult = {
+  txid: string;
+  /** Coins left in the pocket that this transfer did not carry (sweeps carry at most MAX_SWEEP_INPUTS). */
+  remainingInputs: number;
+};
+
 /**
  * Pay `units` TSD from the pocket to `to`. TXC change returns to the pocket.
  * Every coin is checked against its raw previous transaction, the fee is
- * recomputed from those verified values after signing, and a token send is
- * refused unless the node shows the pocket holds the TSD.
+ * recomputed from those verified values after signing, a token send is
+ * refused unless the node shows the pocket's AVAILABLE TSD covers it, and the
+ * coins are reserved in the shared ledger before the bytes leave this process.
  */
 export async function sendFromPocket(
   encKey: string,
@@ -364,6 +411,16 @@ export async function sendFromPocket(
   options: PocketSendOptions | boolean = {},
   legacyBeforeBroadcast?: (txid: string, inputs: string[]) => Promise<void>,
 ): Promise<string> {
+  return (await sendFromPocketDetailed(encKey, to, units, options, legacyBeforeBroadcast)).txid;
+}
+
+export async function sendFromPocketDetailed(
+  encKey: string,
+  to: string,
+  units: bigint,
+  options: PocketSendOptions | boolean = {},
+  legacyBeforeBroadcast?: (txid: string, inputs: string[]) => Promise<void>,
+): Promise<PocketSendResult> {
   const opts: PocketSendOptions =
     typeof options === "boolean" ? { sweepAll: options, beforeBroadcast: legacyBeforeBroadcast } : options;
   if (/^txc1/i.test(to)) throw new Error("Token payments need a T… address");
@@ -374,15 +431,20 @@ export async function sendFromPocket(
       throw new Error("The card's key does not match its pocket address, so nothing was sent.");
     const withToken = units > 0n;
     if (withToken && !opts.sweepAll) {
-      const held = await tsdBalanceUnits(from);
-      if (held < units) throw new Error("Card pocket does not hold enough TSD for this payment");
+      const held = await tsdPocketBalance(from);
+      if (held.available < units) throw new Error("Card pocket does not hold enough TSD for this payment");
     }
     const pocketScript = payments.p2pkh({ address: from, network: TXC_NETWORK }).output;
     if (!pocketScript) throw new Error("bad address");
     const { list, hexOf } = await pocketCoins(from);
     if (list.length === 0) throw new Error("Card pocket has no TXC for the network fee");
+    // Only verified, distinct coins enter selection.
     const verified: Prevout[] = [];
+    const seen = new Set<string>();
     for (const u of list) {
+      const key = `${u.txid}:${u.vout}`;
+      if (seen.has(key)) throw new Error("The same coin was listed twice, so nothing was sent.");
+      seen.add(key);
       const hex = await hexOf(u.txid);
       verified.push({ ...verifyPrevout(u.txid, u.vout, hex, { script: new Uint8Array(pocketScript), value: u.value }), confirmed: u.confirmed });
     }
@@ -390,8 +452,11 @@ export async function sendFromPocket(
     const outs = opts.sweepAll ? 1 : 2;
     const feeFor = (n: number) => BigInt(Math.ceil((11 + n * TXC_P2PKH_INPUT_VB + outs * 34 + (withToken ? 32 : 0)) * rate));
     let picked: Prevout[];
+    let remainingInputs = 0;
     if (opts.sweepAll) {
-      picked = [...verified].sort((a, b) => Number(b.value - a.value)).slice(0, MAX_SWEEP_INPUTS);
+      const sorted = [...verified].sort((a, b) => Number(b.value - a.value));
+      picked = sorted.slice(0, MAX_SWEEP_INPUTS);
+      remainingInputs = sorted.length - picked.length;
     } else {
       const chosen = selectPaymentCoins(verified, (n) => BigInt(DUST) + feeFor(n));
       if (!chosen) throw new Error("Card pocket needs a little more TXC for the network fee");
@@ -400,10 +465,8 @@ export async function sendFromPocket(
     const total = picked.reduce((s, u) => s + u.value, 0n);
     let fee = feeFor(picked.length);
     const psbt = new Psbt({ network: TXC_NETWORK, maximumFeeRate: 10_000_000 });
-    const hexByTxid = new Map<string, string>();
     for (const u of picked) {
       const hex = await hexOf(u.txid);
-      hexByTxid.set(u.txid, hex);
       psbt.addInput({ hash: u.txid, index: u.vout, nonWitnessUtxo: Buffer.from(hex, "hex") });
     }
     if (opts.sweepAll) {
@@ -436,19 +499,25 @@ export async function sendFromPocket(
     const real = actualFee(hex, picked);
     assertSaneFee({ feeSats: real.feeSats, vsize: real.vsize, intendedFeeSats: fee });
     const inputs = picked.map((u) => `${u.txid}:${u.vout}`);
-    await opts.beforeBroadcast?.(tx.getId(), inputs, hex);
+    const localTxid = tx.getId();
+    // The coins are held in the shared ledger before anything else happens.
     const ledger = await pocketSpendsLedger();
+    await ledger.reserve(from, hex);
+    try {
+      await opts.beforeBroadcast?.(localTxid, inputs, hex);
+    } catch (e) {
+      // Nothing was submitted: the hold is released.
+      await ledger.release(localTxid).catch(() => undefined);
+      throw e;
+    }
     try {
       const txid = await broadcast(hex);
-      // Remember what this spent and the change it made, for the next tap.
-      await ledger.note(from, hex).catch(() => undefined);
-      return txid;
+      await ledger.submitted(txid);
+      return { txid, remainingInputs };
     } catch (e) {
-      // The network sees the coins differently: drop our record of them.
-      if (isCoinConflict(e)) await ledger.forget(from).catch(() => undefined);
-      // Not confirmed either way: the transaction may be out there, so its
-      // coins are treated as spent until the record expires.
-      else if (e instanceof TxcBroadcastUncertainError) await ledger.note(from, hex).catch(() => undefined);
+      // The node refused the bytes, or sees the coins differently: this hold is released; the others stand.
+      if (e instanceof TxcBroadcastRejectedError || isCoinConflict(e)) await ledger.release(localTxid).catch(() => undefined);
+      // Not confirmed either way: the transaction may be out there, so the hold stays until the network settles it.
       throw e;
     }
   } finally {
@@ -467,31 +536,43 @@ export interface ResolvedInvoice {
   units: bigint;
 }
 
-export async function resolveTsdInvoice(
-  invoiceId: string,
-  nonce: string,
-): Promise<ResolvedInvoice> {
-  const url = `${NECTAR}/${encodeURIComponent(invoiceId)}?t=${encodeURIComponent(nonce)}`;
-  const r = await fetch(url, {
+type NectarInvoice = {
+  status: string;
+  currency: string;
+  fiat_amount: number;
+  merchant?: { name?: string };
+  options?: { chain: string; tokenSymbol: string | null; key: string }[];
+};
+
+function invoiceUrl(invoiceId: string, nonce: string | null | undefined): string {
+  const base = `${NECTAR}/${encodeURIComponent(invoiceId)}`;
+  return nonce ? `${base}?t=${encodeURIComponent(nonce)}` : base;
+}
+
+async function readInvoice(invoiceId: string, nonce: string | null | undefined): Promise<NectarInvoice> {
+  const r = await fetch(invoiceUrl(invoiceId, nonce), {
     headers: { accept: "application/json" },
     redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   });
   if (!r.ok) throw new Error("Invoice not found");
-  const inv = (await r.json()) as {
-    status: string;
-    currency: string;
-    fiat_amount: number;
-    merchant?: { name?: string };
-    options?: { chain: string; tokenSymbol: string | null; key: string }[];
-  };
+  const inv = (await r.json()) as NectarInvoice;
+  if (!inv || typeof inv !== "object" || typeof inv.status !== "string") throw new Error("Invoice could not be read");
+  return inv;
+}
+
+export async function resolveTsdInvoice(
+  invoiceId: string,
+  nonce: string,
+): Promise<ResolvedInvoice> {
+  const inv = await readInvoice(invoiceId, nonce);
   if (inv.status !== "pending") throw new Error(`Invoice is ${inv.status}`);
   if (String(inv.currency).toUpperCase() !== "USD") throw new Error("Card pays USD invoices only");
   const opt = (inv.options ?? []).find(
     (o) => /^txc/i.test(o.chain) && (o.tokenSymbol ?? "").toUpperCase() === "TSD",
   );
   if (!opt) throw new Error("This merchant doesn't accept TSD");
-  const s = await fetch(url, {
+  const s = await fetch(invoiceUrl(invoiceId, nonce), {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ option: opt.key }),
@@ -504,12 +585,33 @@ export async function resolveTsdInvoice(
     crypto_amount: string | number;
     fiat_amount: number;
   };
+  if (typeof sel.address !== "string" || !/^T[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(sel.address))
+    throw new Error("The invoice names an address this card cannot pay");
   const units = decimalToUnits(sel.crypto_amount);
   if (units <= 0n) throw new Error("Bad invoice amount");
   const usd = validateCardAmount(units, Number(sel.fiat_amount ?? inv.fiat_amount));
   // Also compare the selected crypto amount to the original invoice total.
   validateCardAmount(units, Number(inv.fiat_amount));
   return { merchant: inv.merchant?.name ?? "a merchant", usd, address: sel.address, units };
+}
+
+/**
+ * Right before the service signs, the invoice is read again: it must still be
+ * open, still in USD, still for the amount the row was created with, and
+ * still payable in TSD. A tap approved on Telegram minutes later never pays
+ * an invoice that has since expired, changed or been paid another way.
+ */
+export async function assertInvoiceStillPayable(
+  invoiceId: string,
+  nonce: string | null | undefined,
+  expected: { usd: number },
+): Promise<void> {
+  const inv = await readInvoice(invoiceId, nonce);
+  if (inv.status !== "pending") throw new Error(`Invoice is ${inv.status}; nothing was sent`);
+  if (String(inv.currency).toUpperCase() !== "USD") throw new Error("Invoice currency changed; nothing was sent");
+  if (!(Math.abs(Number(inv.fiat_amount) - expected.usd) < 0.005)) throw new Error("Invoice amount changed; nothing was sent");
+  if (!(inv.options ?? []).some((o) => /^txc/i.test(o.chain) && (o.tokenSymbol ?? "").toUpperCase() === "TSD"))
+    throw new Error("Invoice no longer accepts TSD; nothing was sent");
 }
 
 /* ------------------------------- Telegram ------------------------------- */
@@ -548,15 +650,25 @@ export async function tg(method: string, body: unknown): Promise<unknown> {
   return JSON.parse(t);
 }
 
-export function telegramWebhookSecret(): string {
-  return createHash("sha256")
-    .update(`telegram-webhook:${telegramBotToken() ?? process.env["TELEGRAM_API_KEY"] ?? ""}`)
-    .digest("base64url");
+/**
+ * The secret Telegram must present on every webhook call: TELEGRAM_WEBHOOK_SECRET
+ * when set, otherwise derived from the bot's own token. With neither there is
+ * no secret, and the webhook refuses every call: a service that cannot name
+ * its bot cannot tell Telegram from anyone else.
+ */
+export function telegramWebhookSecret(): string | null {
+  const explicit = process.env["TELEGRAM_WEBHOOK_SECRET"];
+  if (explicit && explicit.length >= 16) return explicit;
+  const token = telegramBotToken();
+  if (!token) return null;
+  return createHash("sha256").update(`telegram-webhook:${token}`).digest("base64url");
 }
 
 export const fmtUsd = (n: number) => `$${n.toFixed(2)}`;
 
 /* ------------------------------- payments ------------------------------- */
+
+export type Settlement = "txc_accepted" | "tsd_settled" | "tsd_rejected";
 
 export type PaymentResult = {
   status: string;
@@ -565,10 +677,11 @@ export type PaymentResult = {
   /**
    * How far the money has got. "txc_accepted": the TXC network took the
    * transaction (the token layer judges it only once it is in a block);
-   * "tsd_settled": the token layer confirmed the TSD moved; "tsd_rejected":
-   * it refused the TSD part although the TXC moved.
+   * "tsd_settled": the token layer confirmed exactly this transfer moved;
+   * "tsd_rejected": it refused the TSD part although the TXC moved, or the
+   * confirmed transfer is not the one this payment intended.
    */
-  settlement?: "txc_accepted" | "tsd_settled" | "tsd_rejected";
+  settlement?: Settlement;
 };
 
 /** How long an attempt may go without a saved txid before it is known to have died before submitting. */
@@ -579,38 +692,64 @@ type PaymentRow = {
   card_id: string;
   pay_to: string;
   amount_units: number | string;
+  usd?: number | string;
+  invoice_id?: string;
+  invoice_nonce?: string | null;
   status: string;
   txid: string | null;
   created_at: string;
   attempt_at?: string | null;
+  attempt_token?: string | null;
   attempt_inputs?: string[] | null;
   tsd_valid?: boolean | null;
 };
+
+type Db = Awaited<ReturnType<typeof admin>>;
+
+/** A write that must change exactly the row it names: anything else is reported as not done. */
+async function fencedUpdate(
+  db: Db,
+  patch: Record<string, unknown>,
+  where: { id: string; token?: string | null; status?: string; txidIs?: string | null; attemptAt?: string | null },
+): Promise<boolean> {
+  let q = db.from("nfc_card_payments").update(patch as never).eq("id", where.id);
+  if (where.status) q = q.eq("status", where.status);
+  if (where.token !== undefined) q = where.token === null ? q.is("attempt_token", null) : q.eq("attempt_token", where.token);
+  if (where.txidIs !== undefined) q = where.txidIs === null ? q.is("txid", null) : q.eq("txid", where.txidIs);
+  if (where.attemptAt !== undefined) q = where.attemptAt === null ? q.is("attempt_at", null) : q.eq("attempt_at", where.attemptAt);
+  const { data, error } = await q.select("id");
+  if (error) return false;
+  return Array.isArray(data) && data.length === 1;
+}
 
 /**
  * A pending payment with no saved txid was never submitted: the txid is saved
  * before the submit. Once its attempt is older than the claim window (or it
  * was never claimed and is older than the window) it is known to have died,
- * and the row is released so it stops blocking the card. Returns the result
- * to report, or null when the row is still live.
+ * and the row is released so it stops blocking the card. The release names
+ * the attempt it read (its time and token) and counts the rows it changed: a
+ * fresh claim taken in between is left alone, and a write that did not happen
+ * is not reported as a failure of the payment. Returns the result to report,
+ * or null when the row is still live or the release could not be confirmed.
  */
 export async function releaseStalePending(
   p: PaymentRow,
-  db: Awaited<ReturnType<typeof admin>>,
+  db: Db,
   now = Date.now(),
 ): Promise<PaymentResult | null> {
   if (p.status !== "pending" || p.txid) return null;
   const since = p.attempt_at ? Date.parse(p.attempt_at) : Date.parse(p.created_at);
   if (!(now - since > ATTEMPT_STALE_MS)) return null;
   const reason = "The payment was not submitted; nothing was sent.";
-  await db
-    .from("nfc_card_payments")
-    .update({ status: "failed", reason, decided_at: new Date(now).toISOString() })
-    .eq("id", p.id)
-    .eq("status", "pending")
-    .is("txid", null);
-  return { status: "failed", reason };
+  const done = await fencedUpdate(
+    db,
+    { status: "failed", reason, decided_at: new Date(now).toISOString() },
+    { id: p.id, status: "pending", txidIs: null, attemptAt: p.attempt_at ?? null, token: p.attempt_token ?? null },
+  );
+  return done ? { status: "failed", reason } : null;
 }
+
+const SENDING_UNCONFIRMED = "Sending was not confirmed; do not pay this invoice again.";
 
 /** Send a payment row that is already claimed as 'pending'. Never throws. */
 export async function executePayment(paymentId: string): Promise<PaymentResult> {
@@ -623,12 +762,14 @@ export async function executePayment(paymentId: string): Promise<PaymentResult> 
   if (row.txid) {
     try {
       if (await findBroadcastTx(row.txid)) {
-        await db
-          .from("nfc_card_payments")
-          .update({ status: "paid", decided_at: new Date().toISOString() })
-          .eq("id", row.id)
-          .eq("status", "pending");
-        return { status: "paid", txid: row.txid, settlement: "txc_accepted" };
+        const done = await fencedUpdate(
+          db,
+          { status: "paid", decided_at: new Date().toISOString() },
+          { id: row.id, status: "pending", txidIs: row.txid },
+        );
+        return done
+          ? { status: "paid", txid: row.txid, settlement: "txc_accepted" }
+          : { status: "sending", txid: row.txid, reason: "The payment was sent; its record could not be updated yet." };
       }
     } catch {
       /* keep the existing spending reservation */
@@ -640,62 +781,57 @@ export async function executePayment(paymentId: string): Promise<PaymentResult> 
     const attemptedAt = Date.parse(row.attempt_at ?? row.created_at);
     if (inputs.length > 0 && (await recheckTxcAttempt(row.txid, inputs, attemptedAt)) === "not-sent") {
       const reason = "TXC did not accept this payment; nothing was sent.";
-      await db
-        .from("nfc_card_payments")
-        .update({ status: "failed", reason, decided_at: new Date().toISOString() })
-        .eq("id", row.id)
-        .eq("status", "pending")
-        .eq("txid", row.txid);
-      return { status: "failed", txid: row.txid, reason };
+      const done = await fencedUpdate(
+        db,
+        { status: "failed", reason, decided_at: new Date().toISOString() },
+        { id: row.id, status: "pending", txidIs: row.txid },
+      );
+      if (done) {
+        const ledger = await pocketSpendsLedger();
+        await ledger.release(row.txid).catch(() => undefined);
+        return { status: "failed", txid: row.txid, reason };
+      }
     }
-    return {
-      status: "sending",
-      txid: row.txid,
-      reason: "Sending was not confirmed; do not pay this invoice again.",
-    };
+    return { status: "sending", txid: row.txid, reason: SENDING_UNCONFIRMED };
   }
   const { data: card } = await db
     .from("nfc_cards")
-    .select("status, enabled, pocket_address")
+    .select("status, enabled, pocket_address, removing_since")
     .eq("id", row.card_id)
     .single();
-  if (card?.status !== "active" || card.enabled === false) {
-    const reason = card?.enabled === false ? "Card is turned off in the wallet" : "card not active";
-    await db
-      .from("nfc_card_payments")
-      .update({ status: "declined", reason, decided_at: new Date().toISOString() })
-      .eq("id", row.id)
-      .eq("status", "pending")
-      .is("txid", null);
-    return { status: "declined", reason };
-  }
+  if (!card) return { status: "declined", reason: "card not active" };
   // One payment at a time per pocket in this process; the database claim
-  // below is what holds across processes.
+  // below is what holds across processes, and it is what declines a row
+  // whose card has been turned off.
   const ledger = await pocketSpendsLedger();
   return ledger.run(card.pocket_address, () => sendPayment(row, card.pocket_address, db));
 }
 
-async function sendPayment(
-  p: PaymentRow,
-  pocketAddress: string,
-  db: Awaited<ReturnType<typeof admin>>,
-): Promise<PaymentResult> {
-  // The atomic step: the card must still be active and on, and no other
-  // attempt on it may be in flight, at the moment this service commits to signing.
-  const { data: claim, error: claimError } = await db.rpc("card_claim_payment", { p_payment_id: p.id });
+type Claim = { result: string; token?: string; lifecycle?: number };
+
+function readClaim(data: unknown): Claim | null {
+  if (!data || typeof data !== "object") return null;
+  const c = data as { result?: unknown; token?: unknown; lifecycle?: unknown };
+  if (typeof c.result !== "string") return null;
+  if (c.result === "ok" && typeof c.token !== "string") return null;
+  return { result: c.result, token: typeof c.token === "string" ? c.token : undefined, lifecycle: typeof c.lifecycle === "number" ? c.lifecycle : undefined };
+}
+
+async function sendPayment(p: PaymentRow, pocketAddress: string, db: Db): Promise<PaymentResult> {
+  // The atomic step: the card must still be active, on and not being removed,
+  // and no other attempt on it may be in flight, at the moment this service
+  // commits to signing. The claim hands back a token; every later write to
+  // this attempt names it, so a worker that outlived its claim changes nothing.
+  const { data: claimData, error: claimError } = await db.rpc("card_claim_payment", { p_payment_id: p.id });
   if (claimError) return { status: "sending", reason: "Could not reserve this payment. Check this invoice before trying again." };
-  if (claim === "card_off") {
-    const reason = "Card is turned off in the wallet";
-    await db
-      .from("nfc_card_payments")
-      .update({ status: "declined", reason, decided_at: new Date().toISOString() })
-      .eq("id", p.id)
-      .eq("status", "pending")
-      .is("txid", null);
-    return { status: "declined", reason };
-  }
-  if (claim === "busy") return { status: "sending", reason: "Another payment on this card is still being sent." };
-  if (claim !== "ok") return { status: "declined", reason: "payment not authorized" };
+  const claim = readClaim(claimData);
+  if (!claim) return { status: "sending", reason: "The card service is being updated. Check this invoice before trying again." };
+  if (claim.result === "card_off") return { status: "declined", reason: "Card is turned off in the wallet" };
+  if (claim.result === "busy") return { status: "sending", reason: "Another payment on this card is still being sent." };
+  if (claim.result !== "ok" || !claim.token) return { status: "declined", reason: "payment not authorized" };
+  const token = claim.token;
+  const fenced = (patch: Record<string, unknown>, more: { txidIs?: string | null } = {}) =>
+    fencedUpdate(db, patch, { id: p.id, status: "pending", token, ...more });
 
   const { data: k } = await db
     .from("nfc_card_keys")
@@ -703,11 +839,18 @@ async function sendPayment(
     .eq("card_id", p.card_id)
     .single();
   if (!k) {
-    await db
-      .from("nfc_card_payments")
-      .update({ status: "declined", reason: "card not active", decided_at: new Date().toISOString() })
-      .eq("id", p.id);
+    await fenced({ status: "declined", reason: "card not active", decided_at: new Date().toISOString() }, { txidIs: null });
     return { status: "declined", reason: "card not active" };
+  }
+  // The invoice is re-read right before signing: it must still be the one the row was made for.
+  if (p.invoice_id) {
+    try {
+      await assertInvoiceStillPayable(p.invoice_id, p.invoice_nonce, { usd: Number(p.usd ?? Number.NaN) });
+    } catch (e) {
+      const reason = (e as Error).message.slice(0, 200);
+      await fenced({ status: "declined", reason, decided_at: new Date().toISOString() }, { txidIs: null });
+      return { status: "declined", reason };
+    }
   }
   let attemptedTxid: string | null = null;
   let savingAttempt = false;
@@ -716,50 +859,35 @@ async function sendPayment(
       expectFrom: pocketAddress,
       beforeBroadcast: async (localTxid, inputs) => {
         savingAttempt = true;
-        const { data: claimed, error } = await db
-          .from("nfc_card_payments")
-          .update({ txid: localTxid, attempt_inputs: inputs, attempt_at: new Date().toISOString() })
-          .eq("id", p.id)
-          .eq("status", "pending")
-          .is("txid", null)
-          .select("id")
-          .maybeSingle();
-        if (error && (error as { code?: string }).code) {
-          // A definite database error: the row was not claimed and nothing was submitted.
+        // The attempt is written against the claim token and must change exactly one row.
+        const saved = await fenced({ txid: localTxid, attempt_inputs: inputs, attempt_at: new Date().toISOString() }, { txidIs: null });
+        if (!saved) {
+          // The row is no longer this worker's attempt (or the write failed): nothing is submitted.
           savingAttempt = false;
-          throw new Error("Could not save this payment attempt. Nothing was submitted.");
+          throw new PaymentAttemptLostError();
         }
-        if (error || !claimed)
-          throw new Error("Could not save this payment attempt. Nothing was submitted.");
         attemptedTxid = localTxid;
         savingAttempt = false;
       },
     });
-    await db
-      .from("nfc_card_payments")
-      .update({ status: "paid", txid, decided_at: new Date().toISOString() })
-      .eq("id", p.id)
-      .eq("status", "pending");
+    const done = await fenced({ status: "paid", txid, decided_at: new Date().toISOString() }, { txidIs: txid });
+    if (!done)
+      return { status: "sending", txid, reason: "The payment was sent; its record could not be updated yet." };
     return { status: "paid", txid, settlement: "txc_accepted" };
   } catch (e) {
+    if (e instanceof PaymentAttemptLostError) {
+      // Fenced write refused: this worker no longer owns the attempt. Report only what is certain.
+      return { status: "sending", reason: "Could not save this payment attempt. Check this invoice before trying again." };
+    }
     if (e instanceof TxcBroadcastRejectedError) {
       // Node refused it and the exact tx is absent: release invoice and daily limit.
       const reason = e.message.slice(0, 200);
-      await db
-        .from("nfc_card_payments")
-        .update({ status: "failed", reason, decided_at: new Date().toISOString() })
-        .eq("id", p.id)
-        .eq("status", "pending")
-        .eq("txid", e.txid);
-      return { status: "failed", txid: e.txid, reason };
+      const done = await fenced({ status: "failed", reason, decided_at: new Date().toISOString() }, { txidIs: e.txid });
+      return done ? { status: "failed", txid: e.txid, reason } : { status: "sending", txid: e.txid, reason: SENDING_UNCONFIRMED };
     }
     if (e instanceof TxcBroadcastUncertainError) {
       // 'pending' already counts toward limits and prevents paying this invoice again.
-      return {
-        status: "sending",
-        txid: e.txid,
-        reason: "Sending was not confirmed; do not pay this invoice again.",
-      };
+      return { status: "sending", txid: e.txid, reason: SENDING_UNCONFIRMED };
     }
     if (attemptedTxid)
       return {
@@ -773,36 +901,81 @@ async function sendPayment(
         reason: "Payment attempt could not be confirmed. Check this invoice before trying again.",
       };
     const reason = (e as Error).message.slice(0, 200);
-    await db
-      .from("nfc_card_payments")
-      .update({ status: "failed", reason, decided_at: new Date().toISOString() })
-      .eq("id", p.id)
-      .eq("status", "pending")
-      .is("txid", null);
-    return { status: "failed", reason };
+    const done = await fenced({ status: "failed", reason, decided_at: new Date().toISOString() }, { txidIs: null });
+    return done ? { status: "failed", reason } : { status: "sending", reason: "Check this invoice before trying again." };
   }
 }
 
+class PaymentAttemptLostError extends Error {
+  constructor() {
+    super("Could not save this payment attempt. Nothing was submitted.");
+    this.name = "PaymentAttemptLostError";
+  }
+}
+
+/** Why a confirmed, valid token transaction is not the transfer a payment intended. */
+export function verdictMismatch(
+  v: OmniVerdict,
+  intent: { txid: string; from: string; to: string; units: bigint },
+): string | null {
+  if (v.txid && v.txid.toLowerCase() !== intent.txid.toLowerCase()) return "it is a different transaction";
+  if (v.sendingaddress !== intent.from) return "it was sent from a different address";
+  if (v.referenceaddress !== intent.to) return "it pays a different address";
+  if (v.propertyid !== TSD_PROPERTY_ID) return "it moves a different token";
+  let amount: bigint;
+  try {
+    amount = decimalToUnits(v.amount ?? "");
+  } catch {
+    return "its amount could not be read";
+  }
+  if (amount !== intent.units) return "it moves a different amount";
+  return null;
+}
+
 /**
- * For a paid tap: has the token layer confirmed the TSD moved? Asked of the
- * node until it answers, then kept on the row. Never changes `status`: the
- * TXC did move; what this records is whether the TSD did too.
+ * For a paid tap: has the token layer confirmed that exactly this transfer
+ * moved — this txid, from the card's pocket, to the invoice address, property
+ * 39, the exact amount? Asked of the node until it answers, then kept on the
+ * row; a verdict that could not be kept is not reported as settled. Never
+ * changes `status`: the TXC did move; what this records is whether the TSD did.
  */
 export async function settlementOf(
-  p: Pick<PaymentRow, "id" | "status" | "txid" | "tsd_valid">,
-  db: Awaited<ReturnType<typeof admin>>,
-): Promise<PaymentResult["settlement"] | undefined> {
+  p: Pick<PaymentRow, "id" | "status" | "txid" | "tsd_valid" | "card_id" | "pay_to" | "amount_units">,
+  db: Db,
+  pocketAddress?: string,
+): Promise<Settlement | undefined> {
   if (p.status !== "paid" || !p.txid) return undefined;
   if (p.tsd_valid === true) return "tsd_settled";
   if (p.tsd_valid === false) return "tsd_rejected";
   try {
+    let from = pocketAddress;
+    if (!from) {
+      const { data: card, error } = await db.from("nfc_cards").select("pocket_address").eq("id", p.card_id).maybeSingle();
+      if (error || !card) return "txc_accepted";
+      from = card.pocket_address;
+    }
     const v = await omniVerdict(p.txid);
     if (v.valid === null) return "txc_accepted";
-    await db
+    let valid = v.valid;
+    let reason: string | undefined;
+    if (!valid) reason = `TSD not accepted: ${v.reason ?? "invalid"}`.slice(0, 200);
+    else {
+      const why = verdictMismatch(v, { txid: p.txid, from, to: p.pay_to, units: BigInt(p.amount_units) });
+      if (why) {
+        valid = false;
+        reason = `TSD verdict does not match this payment: ${why}`.slice(0, 200);
+      }
+    }
+    const { data, error } = await db
       .from("nfc_card_payments")
-      .update({ tsd_valid: v.valid, reason: v.valid ? undefined : `TSD not accepted: ${v.reason ?? "invalid"}`.slice(0, 200) })
-      .eq("id", p.id);
-    return v.valid ? "tsd_settled" : "tsd_rejected";
+      .update({ tsd_valid: valid, tsd_verdict_at: new Date().toISOString(), ...(reason ? { reason } : {}) })
+      .eq("id", p.id)
+      .eq("status", "paid")
+      .eq("txid", p.txid)
+      .is("tsd_valid", null)
+      .select("id");
+    if (error || !data?.length) return "txc_accepted";
+    return valid ? "tsd_settled" : "tsd_rejected";
   } catch {
     return "txc_accepted";
   }
@@ -818,4 +991,21 @@ export async function spentLast24h(cardId: string): Promise<number> {
     .in("status", ["paid", "pending"])
     .gte("created_at", since);
   return (data ?? []).reduce((s, r) => s + Number(r.amount_units) / 100_000_000, 0);
+}
+
+/** Does the service's stored key derive this pocket address? Never throws; a key that cannot be read is "no". */
+export async function keyDerivesPocket(encKey: string, pocketAddress: string): Promise<boolean> {
+  let priv: Uint8Array;
+  try {
+    priv = await decryptKey(encKey);
+  } catch {
+    return false;
+  }
+  try {
+    return p2pkhFromPriv(priv) === pocketAddress;
+  } catch {
+    return false;
+  } finally {
+    priv.fill(0);
+  }
 }

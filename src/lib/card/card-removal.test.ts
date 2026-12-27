@@ -22,10 +22,12 @@ import {
   type TransferState,
   type TsdVerdict,
 } from "./card-removal";
-import type { SweepPlan } from "./pocket-sweep";
+import type { BuiltSweep, SweepPlan } from "./pocket-sweep";
 
 const card: PocketCard = { id: "card-1", index: 2, address: "Tpocket", enabled: true };
 const TXID = "ab".repeat(32);
+const HEX = "00ab";
+const HEX2 = "00cd";
 const INPUTS = ["11".repeat(32) + ":0"];
 
 /** A pocket whose contents and network answers the test controls. */
@@ -42,6 +44,10 @@ function pocket(init: { tsd?: bigint; txc?: number; pending?: number } = {}) {
     broadcastRejects: false,
     killFails: false,
     killUncertain: false,
+    reserved: 0n,
+    signed: 0,
+    planned: 0,
+    unlocked: [] as string[],
     inFlight: 0,
     inFlightFails: false,
     approve: true,
@@ -57,30 +63,36 @@ function pocket(init: { tsd?: bigint; txc?: number; pending?: number } = {}) {
   const deps: RemovalDeps = {
     balance: async () => {
       if (state.balanceFails) throw new Error("explorer down");
-      return { tsdUnits: state.tsd, txcSats: state.txc, pendingTxs: state.pending };
+      return { tsdUnits: state.tsd, tsdReservedUnits: state.reserved, txcSats: state.txc, pendingTxs: state.pending };
     },
     inFlight: async () => {
       if (state.inFlightFails) throw new Error("service down");
       return state.inFlight;
     },
-    build: async (_c, r): Promise<SweepPlan> => {
+    plan: async (_c, r): Promise<SweepPlan> => {
+      state.planned++;
       if (r.txcSats < 20_000)
         return r.tsdUnits > 0n
           ? { kind: "needs-fee", coins: state.coins, totalSats: state.txc }
           : { kind: "empty", coins: state.coins, totalSats: state.txc };
       const batch = Math.min(state.coins, 100);
       return {
-        kind: "built",
-        built: {
-          hex: "hex",
-          txid: TXID,
-          inputs: INPUTS,
-          to: "Twallet",
-          tsdUnits: r.tsdUnits,
-          recipientSats: r.txcSats - 1_000,
-          feeSats: 1_000,
-          remainingInputs: state.coins - batch,
-        },
+        kind: "planned",
+        plan: { inputs: INPUTS, to: "Twallet", tsdUnits: r.tsdUnits, recipientSats: r.txcSats - 1_000, feeSats: 1_000, remainingInputs: state.coins - batch, totalSats: state.txc },
+      };
+    },
+    sign: async (_c, r): Promise<BuiltSweep> => {
+      state.signed++;
+      const batch = Math.min(state.coins, 100);
+      return {
+        hex: HEX,
+        txid: TXID,
+        inputs: INPUTS,
+        to: "Twallet",
+        tsdUnits: r.tsdUnits,
+        recipientSats: r.txcSats - 1_000,
+        feeSats: 1_000,
+        remainingInputs: state.coins - batch,
       };
     },
     approve: async () => {
@@ -105,10 +117,11 @@ function pocket(init: { tsd?: bigint; txc?: number; pending?: number } = {}) {
       return state.status[t.txid] ?? { state: "missing" };
     },
     outspent: async (inputs) => inputs.map(() => (state.spent ? "spent" : "unspent")),
-    disable: async (id) => {
+    lock: async (id) => {
       state.disabled.push(id);
       return { inFlight: state.inFlight };
     },
+    unlock: async (id) => void state.unlocked.push(id),
     kill: async (c, sweep) => {
       if (state.killFails) throw new Error("service down");
       state.killed.push({ id: c.id, sweep, address: c.address });
@@ -159,16 +172,16 @@ describe("Lost/Remove: the card leaves only when its funds are confirmed home", 
     expect(p.state.killed).toEqual([{ id: card.id, sweep: false, address: card.address }]);
     expect(p.deps.store.tracked()).toEqual([]);
   });
-  it("does not turn off a card that is already off, and removes an empty card at once", async () => {
+  it("always takes the service's removal lock, even for a card this page thinks is off, and removes an empty card at once", async () => {
     const p = pocket();
     const out = await beginRemoval(p.deps, { ...card, enabled: false });
-    expect(p.state.disabled).toEqual([]);
+    expect(p.state.disabled).toEqual([card.id]);
     expect(out.kind).toBe("removed");
     expect(p.state.broadcasts).toEqual([]);
   });
-  it("stops completely if the card cannot be turned off", async () => {
+  it("stops completely if the card cannot be locked for removal", async () => {
     const p = pocket({ txc: 500_000 });
-    p.deps.disable = async () => { throw new Error("service down"); };
+    p.deps.lock = async () => { throw new Error("service down"); };
     await expect(beginRemoval(p.deps, card)).rejects.toThrow("service down");
     expect(p.state.broadcasts).toEqual([]);
     expect(p.deps.store.removing(card.id)).toBe(false);
@@ -179,6 +192,8 @@ describe("Lost/Remove: the card leaves only when its funds are confirmed home", 
     const out = await beginRemoval(p.deps, card);
     expect(out.kind).toBe("not-approved");
     expect(p.state.disabled).toEqual([card.id]);
+    expect(p.state.signed).toBe(0);
+    expect(p.state.planned).toBe(1);
     expect(p.state.broadcasts).toEqual([]);
     expect(p.deps.store.get(card.id)).toBeNull();
     expect(p.deps.store.removing(card.id)).toBe(true);
@@ -222,11 +237,13 @@ describe("Lost/Remove: the card leaves only when its funds are confirmed home", 
   });
   it("treats a nonsensical balance as unreadable", async () => {
     const p = pocket({ txc: 500_000 });
-    p.deps.balance = async () => ({ tsdUnits: -1n, txcSats: 5, pendingTxs: 0 });
+    p.deps.balance = async () => ({ tsdUnits: -1n, tsdReservedUnits: 0n, txcSats: 5, pendingTxs: 0 });
     expect((await beginRemoval(p.deps, card)).kind).toBe("unknown");
-    p.deps.balance = async () => ({ tsdUnits: 0n, txcSats: Number.NaN, pendingTxs: 0 });
+    p.deps.balance = async () => ({ tsdUnits: 0n, tsdReservedUnits: 0n, txcSats: Number.NaN, pendingTxs: 0 });
     expect((await continueEmptying(p.deps, card)).kind).toBe("unknown");
-    p.deps.balance = async () => ({ tsdUnits: 0n, txcSats: 0, pendingTxs: -1 });
+    p.deps.balance = async () => ({ tsdUnits: 0n, tsdReservedUnits: 0n, txcSats: 0, pendingTxs: -1 });
+    expect((await continueEmptying(p.deps, card)).kind).toBe("unknown");
+    p.deps.balance = async () => ({ tsdUnits: 0n, tsdReservedUnits: null, txcSats: 0, pendingTxs: 0 });
     expect((await continueEmptying(p.deps, card)).kind).toBe("unknown");
     expect(p.state.killed).toEqual([]);
   });
@@ -258,8 +275,9 @@ describe("Lost/Remove: the card leaves only when its funds are confirmed home", 
     const p = pocket({ txc: 500_000 });
     p.state.broadcastRejects = true;
     await expect(beginRemoval(p.deps, card)).rejects.toThrow("min relay fee");
-    // A definite refusal leaves nothing to account for.
+    // A definite refusal leaves nothing open to account for; the attempt stays on record as refused.
     expect(p.deps.store.get(card.id)).toBeNull();
+    expect(p.deps.store.list(card.id).map((t) => t.state)).toEqual(["rejected"]);
     expect(p.deps.store.removing(card.id)).toBe(true);
     expect((await reconcile(p.deps, card)).kind).toBe("holding");
     p.state.broadcastRejects = false;
@@ -274,7 +292,7 @@ describe("Lost/Remove: the card leaves only when its funds are confirmed home", 
     p.state.killFails = true;
     const out = await reconcile(p.deps, card);
     expect(out.kind).toBe("remove-failed");
-    expect(p.deps.store.get(card.id)).not.toBeNull();
+    expect(p.deps.store.list(card.id)).toHaveLength(1);
     p.state.killFails = false;
     expect((await reconcile(p.deps, card)).kind).toBe("removed");
   });
@@ -322,6 +340,7 @@ describe("the record exists before anything leaves the device", () => {
     p.state.sessionLost = true;
     await expect(moveBack(p.deps, card)).rejects.toThrow("wallet changed");
     expect(p.state.broadcasts).toEqual([]);
+    expect(p.state.signed).toBe(0);
     expect(p.deps.store.get(card.id)).toBeNull();
     const q = pocket();
     q.state.sessionLost = true;
@@ -354,13 +373,17 @@ describe("a pending transfer is never duplicated", () => {
     expect((await reconcile(p.deps, card)).kind).toBe("unknown");
     expect((await continueEmptying(p.deps, card)).kind).toBe("unknown");
     expect(p.state.broadcasts).toHaveLength(1);
-    // Unspent: "Send again" spends the same coins, still in the pocket.
+    // Unspent: "Send again" submits exactly the same bytes, without signing anything new.
     p.state.spent = false;
     p.state.txc = 500_000;
     p.state.coins = 1;
     p.state.pending = 0;
-    sent(await continueEmptying(p.deps, card));
-    expect(p.state.broadcasts).toHaveLength(2);
+    const signedBefore = p.state.signed;
+    const again = sent(await continueEmptying(p.deps, card));
+    expect(again.txid).toBe(TXID);
+    expect(p.state.signed).toBe(signedBefore);
+    expect(p.state.broadcasts).toEqual([HEX, HEX]);
+    expect(p.deps.store.list(card.id)).toHaveLength(1);
   });
 });
 
@@ -390,15 +413,43 @@ describe("reopening the wallet picks the removal up again", () => {
     expect((await reconcile(p.deps, card)).kind).toBe("removed");
     expect(storage.size).toBe(0);
   });
-  it("keeps wallets apart, ignores records of the wrong shape, and refuses to work with damaged ones", () => {
+  it("keeps wallets apart, keeps records of the wrong shape as damaged and refuses to act on that card, and refuses unreadable journals", () => {
     const { storage, api } = kv();
     const a = devicePendingStore("Ta", api);
     a.setRemoving("x", true);
     expect(devicePendingStore("Tb", api).tracked()).toEqual([]);
-    storage.set("hme:card-removal:v2:Td", JSON.stringify({ transfers: { y: { cardId: "y", txid: "short" } } }));
-    expect(devicePendingStore("Td", api).get("y")).toBeNull();
-    storage.set("hme:card-removal:v2:Tc", "{not json");
+    // A malformed entry is never skipped: the card is tracked, and nothing can be sent or removed for it.
+    storage.set("hme:card-removal:v3:Td", JSON.stringify({ v: 3, transfers: { y: [{ cardId: "y", txid: "short" }] }, removing: ["y"], damaged: {} }));
+    const d = devicePendingStore("Td", api);
+    expect(d.tracked()).toEqual(["y"]);
+    expect(() => d.get("y")).toThrow("damaged");
+    expect(() => d.removing("y")).toThrow("damaged");
+    expect(() => d.setRemoving("y", false)).toThrow("damaged");
+    expect(() => d.forget("y")).toThrow("damaged");
+    // Other cards of the same wallet are unaffected.
+    expect(d.get("z")).toBeNull();
+    storage.set("hme:card-removal:v3:Tc", "{not json");
     expect(() => devicePendingStore("Tc", api).tracked()).toThrow("damaged");
+  });
+  it("carries journals from earlier builds over in full, then removes them; a damaged old entry blocks that card", async () => {
+    const { storage, api } = kv();
+    const old: PendingTransfer = { cardId: card.id, index: 2, txid: TXID, inputs: INPUTS, to: "Twallet", tsdUnits: "0", txcSats: 499_000, feeSats: 1_000, moreCoins: false, state: "sent", at: 1 };
+    storage.set("hme:card-removal:v1:Towner", JSON.stringify({ transfers: { [card.id]: old }, removing: [card.id] }));
+    storage.set("hme:card-removal:v2:Towner", JSON.stringify({ transfers: { other: { cardId: "other", txid: "bad" } }, removing: [] }));
+    const store = devicePendingStore("Towner", api);
+    expect(store.get(card.id)?.txid).toBe(TXID);
+    expect(store.removing(card.id)).toBe(true);
+    expect(storage.has("hme:card-removal:v1:Towner")).toBe(false);
+    expect(storage.has("hme:card-removal:v2:Towner")).toBe(false);
+    expect(store.tracked().sort()).toEqual([card.id, "other"].sort());
+    expect(() => store.get("other")).toThrow("damaged");
+    // The carried-over transfer drives the removal to its end like any other.
+    const p = pocket();
+    p.deps.store = store;
+    p.state.status[TXID] = { state: "confirmed", tsd: { kind: "none" } };
+    expect((await reconcile(p.deps, card)).kind).toBe("removed");
+    // A removed card with a damaged record elsewhere in the journal: still kept.
+    expect(JSON.parse(storage.get("hme:card-removal:v3:Towner")!).damaged.other).toHaveLength(1);
   });
   it("storage that fails to write, or does not keep what was written, blocks the send", async () => {
     const p = pocket({ txc: 500_000 });
@@ -515,10 +566,11 @@ describe("Move back, keeping a card, and the override", () => {
     p.confirm();
     expect((await reconcile(p.deps, card)).kind).toBe("removed");
   });
-  it("Keep card: the funds still come home, the card is not removed", async () => {
+  it("Keep card: the service's lock is released, the funds still come home, the card is not removed", async () => {
     const p = pocket({ txc: 500_000 });
     sent(await beginRemoval(p.deps, card));
-    keepCard(p.deps, card);
+    await keepCard(p.deps, card);
+    expect(p.state.unlocked).toEqual([card.id]);
     p.confirm();
     expect((await reconcile(p.deps, card)).kind).toBe("done");
     expect(p.state.killed).toEqual([]);
@@ -534,7 +586,10 @@ describe("Move back, keeping a card, and the override", () => {
     const out = await forceRemove(p.deps, { ...card, enabled: false });
     expect(out.kind).toBe("removed");
     expect(p.state.killed).toEqual([{ id: card.id, sweep: true, address: card.address }]);
-    expect(removedText("Blue", out as Extract<Outcome, { kind: "removed" }>)).toContain("card service sent what was left");
+    const text = removedText("Blue", out as Extract<Outcome, { kind: "removed" }>);
+    expect(text).toContain("submitted a transfer");
+    expect(text).toContain("not confirmed yet");
+    expect(text).not.toContain("is back in your wallet");
     expect(p.deps.store.tracked()).toEqual([]);
   });
   it("Remove anyway whose sweep the service could not confirm leaves the card, with its record, in place", async () => {
@@ -549,6 +604,106 @@ describe("Move back, keeping a card, and the override", () => {
   });
 });
 
+describe("Remove anyway never abandons a transfer this device sent", () => {
+  it("waits for the transfer on its way, and refuses while a TSD verdict is unknown", async () => {
+    const p = pocket({ tsd: 10_00000000n, txc: 500_000 });
+    sent(await beginRemoval(p.deps, card));
+    expect((await forceRemove(p.deps, { ...card, enabled: false })).kind).toBe("waiting");
+    p.confirm({ verdict: { kind: "unknown" } });
+    expect((await forceRemove(p.deps, { ...card, enabled: false })).kind).toBe("tsd-unverified");
+    expect(p.state.killed).toEqual([]);
+    p.state.status[TXID] = { state: "confirmed", tsd: { kind: "settled" } };
+    expect((await forceRemove(p.deps, { ...card, enabled: false })).kind).toBe("removed");
+  });
+});
+
+describe("every transfer stays on record until the card is settled (audit HME-NFC-003)", () => {
+  it("a repeated Lost/Remove after a confirmed TSD transfer with no verdict sends nothing and removes nothing", async () => {
+    const p = pocket({ tsd: 10_00000000n, txc: 1_000_000 });
+    p.state.coins = 150; // more coins than one transfer carries
+    const first = sent(await beginRemoval(p.deps, card));
+    expect(first.tsdUnits).toBe("1000000000");
+    // The TXC network confirms it; the token layer has not judged the TSD; TXC remains in the pocket.
+    p.confirm({ txc: 300_000, coins: 50, verdict: { kind: "unknown" } });
+    expect((await reconcile(p.deps, card)).kind).toBe("tsd-unverified");
+    for (let i = 0; i < 3; i++) {
+      expect((await beginRemoval(p.deps, { ...card, enabled: false })).kind).toBe("tsd-unverified");
+      expect((await continueEmptying(p.deps, card)).kind).toBe("tsd-unverified");
+    }
+    expect(p.state.broadcasts).toHaveLength(1);
+    expect(p.state.signed).toBe(1);
+    expect(p.state.killed).toEqual([]);
+    expect(p.deps.store.list(card.id).map((t) => t.txid)).toEqual([TXID]);
+    // Once the token layer confirms it, the remaining coins go, the record keeps both transfers, and only then is the card removed.
+    p.state.status[TXID] = { state: "confirmed", tsd: { kind: "settled" } };
+    const more = await reconcile(p.deps, card);
+    expect(more.kind).toBe("more-coins");
+    p.deps.sign = async (_c, r) => ({ hex: HEX2, txid: "cd".repeat(32), inputs: ["22".repeat(32) + ":0"], to: "Twallet", tsdUnits: r.tsdUnits, recipientSats: r.txcSats - 1_000, feeSats: 1_000, remainingInputs: 0 });
+    p.deps.broadcast = async (hex) => {
+      p.state.broadcasts.push(hex);
+      p.state.status["cd".repeat(32)] = { state: "pending" };
+      p.state.txc = 0; p.state.coins = 0; p.state.pending = 1;
+      return "cd".repeat(32);
+    };
+    const second = sent(await continueEmptying(p.deps, card));
+    expect(second.tsdUnits).toBe("0");
+    expect(p.deps.store.list(card.id).map((t) => [t.txid, t.state])).toEqual([[TXID, "settled"], ["cd".repeat(32), "sent"]]);
+    expect((await reconcile(p.deps, card)).kind).toBe("waiting");
+    p.state.status["cd".repeat(32)] = { state: "confirmed", tsd: { kind: "none" } };
+    p.state.pending = 0;
+    expect((await reconcile(p.deps, card)).kind).toBe("removed");
+    expect(p.state.killed).toHaveLength(1);
+  });
+  it("a mismatched verdict on an earlier transfer blocks every later send and the removal", async () => {
+    const p = pocket({ tsd: 10_00000000n, txc: 1_000_000 });
+    p.state.coins = 150;
+    sent(await beginRemoval(p.deps, card));
+    p.confirm({ txc: 300_000, coins: 50, verdict: { kind: "mismatch", why: "it moves a different amount" } });
+    expect((await continueEmptying(p.deps, card)).kind).toBe("unknown");
+    expect((await beginRemoval(p.deps, { ...card, enabled: false })).kind).toBe("unknown");
+    expect((await forceRemove(p.deps, { ...card, enabled: false })).kind).toBe("unknown");
+    expect(p.state.broadcasts).toHaveLength(1);
+    expect(p.state.killed).toEqual([]);
+  });
+  it("the verified coin total must equal the balance, for built and empty plans alike", async () => {
+    const p = pocket({ txc: 500_000 });
+    p.deps.plan = async () => ({ kind: "planned", plan: { inputs: INPUTS, to: "Twallet", tsdUnits: 0n, recipientSats: 1, feeSats: 1, remainingInputs: 0, totalSats: 400_000 } });
+    expect((await beginRemoval(p.deps, card)).kind).toBe("unknown");
+    expect(p.state.signed).toBe(0);
+    const q = pocket({ txc: 0 });
+    q.deps.plan = async () => ({ kind: "empty", coins: 0, totalSats: 5_000 });
+    expect((await beginRemoval(q.deps, { ...card, enabled: false })).kind).toBe("unknown");
+    expect(q.state.killed).toEqual([]);
+  });
+  it("reserved TSD keeps the pocket busy: nothing is sent and the card stays", async () => {
+    const p = pocket({ tsd: 10_00000000n, txc: 500_000 });
+    p.state.reserved = 2_00000000n;
+    const out = await beginRemoval(p.deps, card);
+    expect(out.kind).toBe("busy");
+    expect((out as Extract<Outcome, { kind: "busy" }>).why).toContain("settling");
+    expect(p.state.signed).toBe(0);
+    p.state.reserved = 0n;
+    sent(await continueEmptying(p.deps, card));
+  });
+  it("reconcile never plans with a key or signs, however often it runs", async () => {
+    const p = pocket({ txc: 500_000 });
+    p.deps.store.setRemoving(card.id, true);
+    for (let i = 0; i < 5; i++) expect((await reconcile(p.deps, card)).kind).toBe("holding");
+    expect(p.state.signed).toBe(0);
+    expect(p.state.approvals).toBe(0);
+  });
+  it("a record from an older build with no bytes is closed as refused once proven absent, and a new transfer built", async () => {
+    const p = pocket({ txc: 500_000 });
+    const old: PendingTransfer = { cardId: card.id, index: 2, txid: "ee".repeat(32), inputs: INPUTS, to: "Twallet", tsdUnits: "0", txcSats: 1, feeSats: 1, moreCoins: false, state: "sent", at: 0 };
+    p.deps.store = memoryPendingStore([old], [card.id]);
+    p.state.now = MISSING_GRACE_MS + 1;
+    expect((await reconcile(p.deps, card)).kind).toBe("not-found");
+    const t = sent(await continueEmptying(p.deps, card));
+    expect(t.txid).toBe(TXID);
+    expect(p.deps.store.list(card.id).map((x) => [x.txid, x.state])).toEqual([["ee".repeat(32), "rejected"], [TXID, "sent"]]);
+  });
+});
+
 describe("Lost/Remove pressed again while a transfer is on record", () => {
   it("no number of presses removes it while the transfer is unaccounted for", async () => {
     const p = pocket({ txc: 500_000 });
@@ -556,7 +711,19 @@ describe("Lost/Remove pressed again while a transfer is on record", () => {
     delete p.state.status[TXID];
     p.state.now += MISSING_GRACE_MS;
     p.state.txc = 0; p.state.coins = 0; p.state.pending = 0; // explorer shows an empty pocket, but the transfer is nowhere
-    for (let i = 0; i < 3; i++) expect((await beginRemoval(p.deps, { ...card, enabled: false })).kind).toBe("not-found");
+    // "Check now" reports it; every press of Lost/Remove submits the same bytes again and removes nothing.
+    expect((await reconcile(p.deps, card)).kind).toBe("not-found");
+    for (let i = 0; i < 3; i++) {
+      const again = sent(await beginRemoval(p.deps, { ...card, enabled: false }));
+      expect(again.txid).toBe(TXID);
+      // Straight after a resend the transfer counts as on its way again; only after the grace is it resent.
+      expect((await beginRemoval(p.deps, { ...card, enabled: false })).kind).toBe("waiting");
+      delete p.state.status[TXID]; // the network loses it again
+      p.state.now += MISSING_GRACE_MS;
+    }
+    expect(p.state.broadcasts).toEqual([HEX, HEX, HEX, HEX]);
+    expect(p.state.signed).toBe(1);
+    expect(p.deps.store.list(card.id)).toHaveLength(1);
     expect(p.state.killed).toEqual([]);
     // Once the network does list it confirmed, either button finishes.
     p.confirm();

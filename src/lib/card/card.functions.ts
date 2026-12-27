@@ -7,7 +7,8 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { TxcBroadcastRejectedError, TxcBroadcastUncertainError } from "@/lib/txc/broadcast-submit";
+import { findBroadcastTx, submitTxcHex, TxcBroadcastRejectedError, TxcBroadcastUncertainError } from "@/lib/txc/broadcast-submit";
+import { recheckTxcAttempt } from "@/lib/txc/broadcast-recheck";
 
 const envelope = z.object({
   owner: z.string().min(26).max(64),
@@ -55,16 +56,23 @@ async function open(s: typeof import("./card.server"), data: Env, action: string
   return owner;
 }
 
-/** A live payment on this card: pending with a saved txid, or an attempt claimed moments ago. */
+/**
+ * Payments on this card the service has not finished with: every pending row,
+ * whether claimed, submitted or waiting. The same rule card_kill applies, so
+ * nothing this reports as clear can still block the final step.
+ */
 async function inFlightCount(db: Awaited<ReturnType<typeof import("./card.server").admin>>, cardId: string): Promise<number> {
-  const { data, error } = await db
+  const { count, error } = await db
     .from("nfc_card_payments")
-    .select("id, txid, attempt_at")
+    .select("id", { count: "exact", head: true })
     .eq("card_id", cardId)
     .eq("status", "pending");
-  if (error) throw new Error("Couldn't check this card's payments");
-  const since = Date.now() - 2 * 60 * 1000;
-  return (data ?? []).filter((p) => p.txid || (p.attempt_at && Date.parse(p.attempt_at) > since)).length;
+  if (error || typeof count !== "number") throw new Error("Couldn't check this card's payments");
+  return count;
+}
+
+function num(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 }
 
 export const linkCard = createServerFn({ method: "POST" })
@@ -116,6 +124,8 @@ export const updateCard = createServerFn({ method: "POST" })
       .extend({
         cardId: z.string().uuid(),
         enabled: z.boolean().optional(),
+        /** true: take the removal lock (off, cannot be turned on, no new taps). false: release it; the card stays off. */
+        removing: z.boolean().optional(),
         unlock: z.boolean().optional(),
         newTelegramCode: z.boolean().optional(),
         clearApprovers: z.boolean().optional(),
@@ -124,60 +134,67 @@ export const updateCard = createServerFn({ method: "POST" })
     const db = await s.admin();
     const { data: card, error: readError } = await db
       .from("nfc_cards")
-      .select("id, status, pin_hash")
+      .select("id, status, pin_hash, removing_since")
       .eq("id", b.cardId)
       .eq("owner_address", owner)
       .maybeSingle();
     if (readError) throw new Error("Couldn't read the card");
     if (!card || card.status === "killed") throw new Error("Card not found");
+    let inFlight = 0;
+    // Lifecycle changes go through the database functions, which make the
+    // state change and the cancellation of waiting taps one transaction and
+    // move the card's lifecycle version so no older view can act on it.
+    if (b.removing === true) {
+      const { data: r, error } = await db.rpc("card_begin_removal", { p_card_id: card.id, p_owner: owner });
+      if (error) throw new Error(error.message.includes("not found") ? "Card not found" : "Couldn't lock the card for removal");
+      inFlight = num((r as { in_flight?: unknown } | null)?.in_flight, Number.NaN);
+      if (!Number.isFinite(inFlight)) throw new Error("Couldn't lock the card for removal");
+    } else if (b.removing === false) {
+      const { error } = await db.rpc("card_keep", { p_card_id: card.id, p_owner: owner });
+      if (error) throw new Error("Couldn't keep the card");
+    }
+    if (b.enabled != null) {
+      if (b.enabled && !b.pin && !card.pin_hash) throw new Error("Set a PIN before activating the card");
+      if (b.enabled && card.removing_since) throw new Error("This card is being removed and cannot be turned on");
+    }
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (b.label) patch["label"] = b.label;
     if (b.pinRule) patch["pin_rule"] = "always";
     if (b.pinAboveUsd != null) patch["pin_above_usd"] = b.pinAboveUsd;
     if (b.perTapUsd != null) patch["per_tap_usd"] = b.perTapUsd;
     if (b.dailyUsd != null) patch["daily_usd"] = b.dailyUsd;
-    if (b.enabled != null) patch["enabled"] = b.enabled;
     if (b.pin) {
       const h = await s.hashPin(b.pin);
       patch["pin_hash"] = h.hash;
       patch["pin_salt"] = h.salt;
     }
-    if ((b.pinRule || b.unlock || b.enabled) && !b.pin && !card.pin_hash) throw new Error("Set a PIN before activating the card");
+    if ((b.pinRule || b.unlock) && !b.pin && !card.pin_hash) throw new Error("Set a PIN before activating the card");
     if (b.unlock) {
       patch["status"] = "active";
       patch["wrong_pins"] = 0;
     }
     if (b.newTelegramCode) patch["telegram_code"] = code();
     if (b.clearApprovers) patch["approver_chat_ids"] = [];
-    // The write names the owner and refuses a removed card; it must change exactly one row.
-    const { data: written, error } = await db
-      .from("nfc_cards")
-      .update(patch as never)
-      .eq("id", card.id)
-      .eq("owner_address", owner)
-      .neq("status", "killed")
-      .select("id");
-    if (error || !written?.length) throw new Error("Couldn't save the card settings");
-    let inFlight = 0;
-    if (b.enabled === false) {
-      // Turning the card off cancels what has not started: taps waiting for a
-      // Telegram OK, and pending rows no attempt has claimed. A tap already
-      // being signed or submitted keeps its reservation and is reported.
-      const now = new Date().toISOString();
-      const { error: e1 } = await db
-        .from("nfc_card_payments")
-        .update({ status: "declined", reason: "Card turned off", decided_at: now })
-        .eq("card_id", card.id)
-        .eq("status", "approval");
-      const { error: e2 } = await db
-        .from("nfc_card_payments")
-        .update({ status: "declined", reason: "Card turned off", decided_at: now })
-        .eq("card_id", card.id)
-        .eq("status", "pending")
-        .is("txid", null)
-        .is("attempt_at", null);
-      if (e1 || e2) throw new Error("The card is off, but waiting taps could not all be cancelled — check its spends");
-      inFlight = await inFlightCount(db, card.id);
+    if (Object.keys(patch).length > 1) {
+      // The write names the owner and refuses a removed card; it must change exactly one row.
+      const { data: written, error } = await db
+        .from("nfc_cards")
+        .update(patch as never)
+        .eq("id", card.id)
+        .eq("owner_address", owner)
+        .neq("status", "killed")
+        .select("id");
+      if (error || !written?.length) throw new Error("Couldn't save the card settings");
+    }
+    if (b.enabled != null) {
+      const { data: r, error } = await db.rpc("card_set_enabled", { p_card_id: card.id, p_owner: owner, p_enabled: b.enabled });
+      if (error) {
+        if (/being removed/.test(error.message)) throw new Error("This card is being removed and cannot be turned on");
+        if (/PIN/.test(error.message)) throw new Error("Set a PIN before activating the card");
+        throw new Error(b.enabled ? "Couldn't turn the card on" : "The card could not be turned off — check its spends");
+      }
+      inFlight = num((r as { in_flight?: unknown } | null)?.in_flight, Number.NaN);
+      if (!Number.isFinite(inFlight)) throw new Error("The card's state could not be confirmed — check its spends");
     }
     return { ok: true, inFlight };
   });
@@ -190,14 +207,87 @@ export type KillResult = {
   note: string;
 };
 
+/** One fallback sweep the service journaled, as the database keeps it. */
+type SweepRow = { txid: string; hex: string; inputs: string[] | null; status: string; created_at: string; tsd_units: number };
+
+/**
+ * Account for every fallback sweep journaled for this card before anything
+ * new is built or deleted. A sweep the network has is marked sent; one that
+ * is proven absent with its coins unspent is marked not_sent (and, when its
+ * exact bytes can still be submitted, they are submitted again rather than a
+ * new transaction built); anything in between stays unresolved and blocks.
+ * Returns the open sweep when one remains, else null.
+ */
+async function reconcileSweeps(
+  db: Awaited<ReturnType<typeof import("./card.server").admin>>,
+  cardId: string,
+): Promise<{ open: SweepRow | null; lastSent: SweepRow | null }> {
+  const { data, error } = await db
+    .from("nfc_card_sweeps")
+    .select("txid, hex, inputs, status, created_at, tsd_units")
+    .eq("card_id", cardId)
+    .order("created_at", { ascending: true });
+  if (error) throw new Error("Couldn't read this card's earlier transfers");
+  const mark = async (txid: string, status: string, note?: string) => {
+    const { data: w, error: e } = await db
+      .from("nfc_card_sweeps")
+      .update({ status, resolved_at: new Date().toISOString(), ...(note ? { note: note.slice(0, 200) } : {}) })
+      .eq("txid", txid)
+      .select("txid");
+    if (e || !w?.length) throw new Error("Couldn't record the earlier transfer's state");
+  };
+  let lastSent: SweepRow | null = null;
+  for (const row of (data ?? []) as SweepRow[]) {
+    if (row.status === "sent" || row.status === "confirmed") {
+      lastSent = row;
+      continue;
+    }
+    if (row.status === "rejected" || row.status === "not_sent") continue;
+    // submitting or uncertain: ask the network about exactly this transaction.
+    let found: boolean;
+    try {
+      found = await findBroadcastTx(row.txid);
+    } catch {
+      return { open: row, lastSent };
+    }
+    if (found) {
+      await mark(row.txid, "sent");
+      lastSent = row;
+      continue;
+    }
+    const verdict = await recheckTxcAttempt(row.txid, row.inputs ?? [], Date.parse(row.created_at));
+    if (verdict !== "not-sent") return { open: row, lastSent };
+    // Proven absent with its coins still in the pocket: the exact bytes go again.
+    try {
+      const txid = await submitTxcHex(row.hex);
+      if (txid !== row.txid) throw new Error("The network returned a different transaction id");
+      await mark(row.txid, "sent");
+      lastSent = row;
+    } catch (e) {
+      if (e instanceof TxcBroadcastRejectedError) {
+        await mark(row.txid, "rejected", e.message);
+        continue;
+      }
+      if (e instanceof TxcBroadcastUncertainError) {
+        await mark(row.txid, "uncertain");
+        return { open: row, lastSent };
+      }
+      throw e;
+    }
+  }
+  return { open: null, lastSent };
+}
+
 /**
  * Stop the card for good and delete the service's copy of its key. The
  * wallet empties the pocket on-device first (Move back / Lost-Remove rules);
  * `sweep` asks the service to send whatever it still finds in the pocket to
  * the card's return address before the key goes — the owner's "Remove
  * anyway" override. The request names the pocket and return address the
- * wallet derived; they must match the card's record, and the stored key must
- * derive that pocket, or nothing happens.
+ * wallet derived; they must match the card's record, the stored key must
+ * derive that pocket, every earlier fallback sweep must be accounted for, and
+ * the database re-checks the binding at the final step, or nothing happens.
+ * A sweep is never a reason to delete the key on an uncertain outcome.
  */
 export const killCard = createServerFn({ method: "POST" })
   .inputValidator((raw: unknown) => envelope.parse(raw))
@@ -218,45 +308,65 @@ export const killCard = createServerFn({ method: "POST" })
     if (card.pocket_account !== b.pocketIndex || card.pocket_address !== b.pocketAddress || card.return_address !== b.returnAddress)
       throw new Error("This card's record does not match your wallet, so nothing was changed");
     if (card.status === "killed") return { killed: true, txid: null, note: "" };
-    // Off first, so no new tap is claimed while this runs.
-    if (card.enabled) {
-      const { data: off, error } = await db
-        .from("nfc_cards")
-        .update({ enabled: false, updated_at: new Date().toISOString() })
-        .eq("id", card.id)
-        .eq("owner_address", owner)
-        .select("id");
-      if (error || !off?.length) throw new Error("Couldn't turn the card off");
-    }
-    if ((await inFlightCount(db, card.id)) > 0)
+    // The removal lock first: off, no new claims, and no re-enable from anywhere while this runs.
+    const { data: lock, error: lockError } = await db.rpc("card_begin_removal", { p_card_id: card.id, p_owner: owner });
+    if (lockError) throw new Error("Couldn't turn the card off");
+    if (num((lock as { in_flight?: unknown } | null)?.in_flight, Number.NaN) !== 0)
       throw new Error("A tap on this card is still being sent — try again in a minute");
     const { data: k, error: keyError } = await db.from("nfc_card_keys").select("enc_key").eq("card_id", card.id).maybeSingle();
     if (keyError) throw new Error("Couldn't read the card's key record");
-    let txid: string | null = null;
     let note = "";
+    if (!k) {
+      // A live card with no key on file: the service cannot spend from it, so
+      // shutting it down is safe, but the state is named rather than passed off.
+      note = "The card service had no key on file for this card; its pocket was not touched.";
+    } else if (!(await s.keyDerivesPocket(k.enc_key, card.pocket_address))) {
+      throw new Error("The card service's key record does not derive this card's pocket. Nothing was changed; contact support before removing this card.");
+    }
+    // Every earlier fallback sweep is accounted for before anything new is built or deleted.
+    const earlier = await reconcileSweeps(db, card.id);
+    if (earlier.open)
+      return {
+        killed: false,
+        txid: earlier.open.txid,
+        note: "An earlier transfer from this card's pocket is not yet confirmed by the network. The card was not removed; try again in a few minutes.",
+      };
+    let txid: string | null = earlier.lastSent?.txid ?? null;
     if (k && sweep) {
       const ledger = await s.pocketSpendsLedger();
       try {
-        txid = await ledger.run(card.pocket_address, async () => {
+        const r = await ledger.run(card.pocket_address, async () => {
           // Unknown TSD is never treated as zero: that would move the fee money and strand the TSD.
-          const tsd = await s.tsdBalanceUnits(card.pocket_address);
-          return s.sendFromPocket(k.enc_key, card.return_address, tsd, {
+          // Reserved TSD is still settling in the token layer and cannot be moved yet.
+          const tsd = await s.tsdPocketBalance(card.pocket_address);
+          if (tsd.reserved > 0n) throw new ReservedTsdError();
+          return s.sendFromPocketDetailed(k.enc_key, card.return_address, tsd.available, {
             sweepAll: true,
             expectFrom: card.pocket_address,
-            beforeBroadcast: async (localTxid, _inputs, hex) => {
+            beforeBroadcast: async (localTxid, inputs, hex) => {
               const { error } = await db.from("nfc_card_sweeps").insert({
                 txid: localTxid,
                 card_id: card.id,
                 pocket_address: card.pocket_address,
                 to_address: card.return_address,
-                tsd_units: Number(tsd),
+                tsd_units: Number(tsd.available),
+                inputs,
                 hex,
               });
               if (error && error.code !== "23505") throw new Error("Couldn't record the sweep, so nothing was sent");
             },
           });
         });
-        await db.from("nfc_card_sweeps").update({ status: "sent" }).eq("txid", txid);
+        txid = r.txid;
+        const { data: w, error } = await db.from("nfc_card_sweeps").update({ status: "sent" }).eq("txid", r.txid).select("txid");
+        if (error || !w?.length)
+          return { killed: false, txid: r.txid, note: "The transfer was sent but its record could not be updated. The card was not removed; try again in a few minutes." };
+        if (r.remainingInputs > 0)
+          return {
+            killed: false,
+            txid: r.txid,
+            note: `The pocket held more coins than one transfer carries; ${r.remainingInputs} remain. The card was not removed; try again once this transfer confirms.`,
+          };
       } catch (e) {
         if (e instanceof TxcBroadcastUncertainError) {
           // The transaction may or may not be out there. Keep the key and the record; the owner tries again later.
@@ -264,8 +374,11 @@ export const killCard = createServerFn({ method: "POST" })
           return { killed: false, txid: e.txid, note: "The sweep was submitted but not confirmed by the network. The card was not removed; try again in a few minutes." };
         }
         if (e instanceof TxcBroadcastRejectedError) {
-          await db.from("nfc_card_sweeps").update({ status: "rejected" }).eq("txid", e.txid);
+          const { error } = await db.from("nfc_card_sweeps").update({ status: "rejected", note: e.message.slice(0, 200) }).eq("txid", e.txid);
+          if (error) return { killed: false, txid: e.txid, note: "The network refused the transfer and its record could not be updated. The card was not removed." };
           note = e.message.slice(0, 160);
+        } else if (e instanceof ReservedTsdError) {
+          return { killed: false, txid: null, note: e.message };
         } else if (/no TXC|Not enough TXC|needs a little more TXC/.test((e as Error).message)) {
           note = (e as Error).message;
         } else {
@@ -273,10 +386,29 @@ export const killCard = createServerFn({ method: "POST" })
         }
       }
     }
-    const { data: killed, error: killError } = await db.rpc("card_kill", { p_card_id: card.id, p_owner: owner });
-    if (killError || killed !== true) throw new Error(killError?.message?.includes("still being sent") ? "A tap on this card is still being sent — try again in a minute" : "Couldn't remove the card");
+    const { data: killed, error: killError } = await db.rpc("card_kill", {
+      p_card_id: card.id,
+      p_owner: owner,
+      p_pocket_account: b.pocketIndex,
+      p_pocket_address: b.pocketAddress,
+      p_return_address: b.returnAddress,
+    });
+    if (killError || killed !== true) {
+      const m = killError?.message ?? "";
+      if (m.includes("still being sent")) throw new Error("A tap on this card is still being sent — try again in a minute");
+      if (m.includes("not yet accounted")) throw new Error("An earlier transfer from this card is not yet confirmed — try again in a few minutes");
+      if (m.includes("does not match")) throw new Error("This card's record does not match your wallet, so nothing was changed");
+      throw new Error("Couldn't remove the card");
+    }
     return { killed: true, txid, note };
   });
+
+class ReservedTsdError extends Error {
+  constructor() {
+    super("Some of this card's TSD is reserved by the token layer and cannot be moved yet. The card was not removed; try again in a few minutes.");
+    this.name = "ReservedTsdError";
+  }
+}
 
 /** Read-only check that a physical card is the linked one; never returns its ID. */
 export const checkCardUid = createServerFn({ method: "POST" })
@@ -320,7 +452,7 @@ export const listCards = createServerFn({ method: "POST" })
     const db = await s.admin();
     const { data: cards, error } = await db
       .from("nfc_cards")
-      .select("id, label, status, enabled, uid_hint, pocket_account, pocket_address, return_address, pin_rule, pin_above_usd, per_tap_usd, daily_usd, telegram_code, approver_chat_ids, wrong_pins, created_at")
+      .select("id, label, status, enabled, uid_hint, pocket_account, pocket_address, return_address, pin_rule, pin_above_usd, per_tap_usd, daily_usd, telegram_code, approver_chat_ids, wrong_pins, created_at, removing_since, lifecycle_version")
       .eq("owner_address", owner)
       .neq("status", "killed")
       .order("created_at");
@@ -329,7 +461,7 @@ export const listCards = createServerFn({ method: "POST" })
     for (const c of cards ?? []) {
       const { data: pays, error: payError } = await db
         .from("nfc_card_payments")
-        .select("id, merchant, usd, status, reason, txid, created_at, tsd_valid")
+        .select("id, merchant, usd, status, reason, txid, created_at, tsd_valid, card_id, pay_to, amount_units")
         .eq("card_id", c.id)
         .order("created_at", { ascending: false })
         .limit(20);
@@ -339,6 +471,9 @@ export const listCards = createServerFn({ method: "POST" })
         label: c.label,
         status: c.status,
         enabled: c.enabled,
+        /** The removal lock is held (by this or another of the owner's devices). */
+        removing: !!c.removing_since,
+        lifecycle: c.lifecycle_version,
         uidHint: c.uid_hint,
         pocketIndex: c.pocket_account,
         pocketAddress: c.pocket_address,
@@ -350,7 +485,7 @@ export const listCards = createServerFn({ method: "POST" })
         telegramCode: c.telegram_code,
         approvers: (c.approver_chat_ids ?? []).length,
         wrongPins: c.wrong_pins,
-        payments: (pays ?? []).map((p) => ({
+        payments: await Promise.all((pays ?? []).map(async (p) => ({
           id: p.id,
           merchant: p.merchant,
           usd: Number(p.usd),
@@ -358,9 +493,8 @@ export const listCards = createServerFn({ method: "POST" })
           reason: p.reason,
           txid: p.txid,
           created_at: p.created_at,
-          settlement:
-            p.status === "paid" ? (p.tsd_valid === true ? "tsd_settled" : p.tsd_valid === false ? "tsd_rejected" : "txc_accepted") : null,
-        })),
+          settlement: p.status === "paid" ? ((await s.settlementOf(p, db, c.pocket_address)) ?? "txc_accepted") : null,
+        }))),
       });
     }
     // Pocket numbers already used by this owner, killed cards included, so a

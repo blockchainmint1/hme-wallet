@@ -1,15 +1,20 @@
 /**
- * Build and sign, on this device, the transaction that moves a card pocket's
- * TSD and TXC back to the owner's wallet. The pocket key is derived from the
- * unlocked seed (m/44'/696969'/1107'/0/N); nothing is asked of the card
- * service. Pure given its inputs, so it is tested with a synthetic key.
+ * The transaction that moves a card pocket's TSD and TXC back to the owner's
+ * wallet, in two steps that are kept apart on purpose:
  *
- * Nothing the explorer says about a coin is taken on trust: each coin is
- * checked against its raw previous transaction (id, output, script, value)
- * before it is spent, and the fee is recomputed from those verified values
- * after signing. One transfer carries at most MAX_SWEEP_INPUTS coins. The TSD
- * rides on the first transfer (Omni takes the sender from the first input and
- * the recipient from the first non-data output), the remaining coins follow.
+ *   planPocketSweep  – no key, no signature: checks every coin against its raw
+ *                      previous transaction, decides whether the pocket is
+ *                      empty, dust, stuck TSD or worth moving, and estimates
+ *                      the fee. Safe to run on every page load.
+ *   signPocketSweep  – after the owner's fresh approval: derives the pocket key
+ *                      from the unlocked seed (m/44'/696969'/1107'/0/N), signs,
+ *                      and checks the signed fee against the verified values.
+ *
+ * Nothing is asked of the card service. Pure given its inputs, so it is tested
+ * with a synthetic key. One transfer carries at most MAX_SWEEP_INPUTS coins.
+ * The TSD rides on the first transfer (Omni takes the sender from the first
+ * input and the recipient from the first non-data output), the remaining
+ * coins follow.
  */
 import type { BIP32Interface } from "bip32";
 import { payments, Psbt } from "bitcoinjs-lib";
@@ -24,6 +29,22 @@ import { actualFee, assertSaneFee, hexToBytes, verifyPrevout, type VerifiedPrevo
 export const MAX_SWEEP_INPUTS = 100;
 
 export type PocketCoin = { txid: string; vout: number; value: number };
+
+/** What a transfer would do, before anything is signed. */
+export type SweepEstimate = {
+  /** The coins it would spend, as txid:vout. */
+  inputs: string[];
+  to: string;
+  tsdUnits: bigint;
+  /** What the wallet would receive in TXC, in satoshis, at the estimated fee. */
+  recipientSats: number;
+  /** Estimated; the signed transaction's fee may be a few satoshis higher. */
+  feeSats: number;
+  /** Coins left in the pocket for a later transfer. */
+  remainingInputs: number;
+  /** Every coin in the pocket, verified, in satoshis. */
+  totalSats: number;
+};
 
 export type BuiltSweep = {
   hex: string;
@@ -42,7 +63,7 @@ export type BuiltSweep = {
 };
 
 export type SweepPlan =
-  | { kind: "built"; built: BuiltSweep }
+  | { kind: "planned"; plan: SweepEstimate }
   /**
    * No TSD, and no TXC worth moving. `coins` says how many coins the pocket
    * has and `totalSats` what they add up to: zero coins is an empty pocket,
@@ -52,8 +73,7 @@ export type SweepPlan =
   /** TSD is in the pocket but there is too little TXC to pay for moving it. */
   | { kind: "needs-fee"; coins: number; totalSats: number };
 
-export function buildPocketSweep(args: {
-  node: BIP32Interface;
+export type SweepArgs = {
   /** The pocket's own address; every coin must belong to it. */
   from: string;
   /** The owner's wallet address: a T… address so the TSD can follow. */
@@ -63,8 +83,19 @@ export function buildPocketSweep(args: {
   /** Raw hex of each coin's transaction, by txid. */
   txHex: Record<string, string>;
   feeRate: number;
-}): SweepPlan {
-  const { node, from, to, tsdUnits, feeRate } = args;
+};
+
+type Verified = {
+  picked: VerifiedPrevout[];
+  remainingInputs: number;
+  totalSats: number;
+  payload: Uint8Array | null;
+  feeSats: number;
+};
+
+/** Everything both steps agree on: verified coins, the batch, the payload and the fee estimate. */
+function prepare(args: SweepArgs): { kind: "ok"; v: Verified } | Exclude<SweepPlan, { kind: "planned" }> {
+  const { from, to, tsdUnits, feeRate } = args;
   const withTsd = tsdUnits > 0n;
   if (withTsd && !/^T/.test(to)) throw new Error("TSD can only be moved to a T… address");
   if (!Number.isFinite(feeRate) || feeRate < 1) throw new Error("Invalid fee rate");
@@ -90,13 +121,50 @@ export function buildPocketSweep(args: {
   if (picked.length === 0) return withTsd ? { kind: "needs-fee", ...none } : { kind: "empty", ...none };
 
   const payload = withTsd ? buildSimpleSendPayload(TSD_PROPERTY_ID, tsdUnits) : null;
-  const total = picked.reduce((s, c) => s + c.value, 0n);
   const vsize = txcVsizeFor(
     picked.map(() => "bip44" as const),
     [to],
     payload ? payload.length : 0,
   );
-  let feeSats = Math.ceil(vsize * feeRate);
+  const feeSats = Math.ceil(vsize * feeRate);
+  if (feeSats / vsize >= TXC_MAX_FEE_RATE) throw new Error("The TXC network fee is unusually high right now, so nothing was sent.");
+  const total = picked.reduce((s, c) => s + c.value, 0n);
+  if (total - BigInt(feeSats) < BigInt(DUST_SATS)) return withTsd ? { kind: "needs-fee", ...none } : { kind: "empty", ...none };
+  return { kind: "ok", v: { picked, remainingInputs, totalSats, payload, feeSats } };
+}
+
+/** Step one: what emptying the pocket would take. Never touches a key. */
+export function planPocketSweep(args: SweepArgs): SweepPlan {
+  const r = prepare(args);
+  if (r.kind !== "ok") return r;
+  const { picked, remainingInputs, totalSats, feeSats } = r.v;
+  const total = picked.reduce((s, c) => s + c.value, 0n);
+  return {
+    kind: "planned",
+    plan: {
+      inputs: picked.map((c) => `${c.txid}:${c.vout}`),
+      to: args.to,
+      tsdUnits: args.tsdUnits,
+      recipientSats: Number(total - BigInt(feeSats)),
+      feeSats,
+      remainingInputs,
+      totalSats,
+    },
+  };
+}
+
+/**
+ * Step two: sign exactly what was planned. Verifies the coins again from the
+ * same inputs, so a plan cannot be swapped under the signature. Throws if the
+ * pocket is not worth moving (the caller should have planned first).
+ */
+export function signPocketSweep(args: SweepArgs & { node: BIP32Interface }): BuiltSweep {
+  const r = prepare(args);
+  if (r.kind !== "ok") throw new Error("Nothing to move from this pocket");
+  const { node, to } = args;
+  const { picked, remainingInputs, payload } = r.v;
+  const total = picked.reduce((s, c) => s + c.value, 0n);
+  let feeSats = r.v.feeSats;
 
   const attempt = (fee: number) => {
     const send = total - BigInt(fee);
@@ -121,34 +189,31 @@ export function buildPocketSweep(args: {
   // the node would refuse.
   let bumped = 0;
   for (let round = 0; ; round++) {
-    const r = attempt(feeSats);
-    if (!r) return withTsd ? { kind: "needs-fee", ...none } : { kind: "empty", ...none };
-    const real = r.tx.virtualSize();
+    const made = attempt(feeSats);
+    if (!made) throw new Error("Not enough TXC in this pocket to pay for its own transfer");
+    const real = made.tx.virtualSize();
     if (feeSats / real >= TXC_MAX_FEE_RATE)
       throw new Error("The TXC network fee is unusually high right now, so nothing was sent.");
     const floor = Math.ceil(real);
     if (feeSats >= floor) {
-      const out = r.tx.outs.find((o) => o.value > 0n);
+      const out = made.tx.outs.find((o) => o.value > 0n);
       if (!out || payments.p2pkh({ output: Buffer.from(out.script), network: TXC_NETWORK }).address !== to)
         throw new Error("The transfer did not pay the wallet address");
-      if (r.tx.outs.filter((o) => o.value > 0n).length !== 1)
+      if (made.tx.outs.filter((o) => o.value > 0n).length !== 1)
         throw new Error("The transfer pays more than one address");
-      const hex = r.tx.toHex();
+      const hex = made.tx.toHex();
       // The fee the network takes, from verified coin values, is exactly the planned one.
       const check = actualFee(hex, picked);
       assertSaneFee({ feeSats: check.feeSats, vsize: check.vsize, intendedFeeSats: feeSats });
       return {
-        kind: "built",
-        built: {
-          hex,
-          txid: r.tx.getId(),
-          inputs: picked.map((c) => `${c.txid}:${c.vout}`),
-          to,
-          tsdUnits,
-          recipientSats: Number(r.send),
-          feeSats,
-          remainingInputs,
-        },
+        hex,
+        txid: made.tx.getId(),
+        inputs: picked.map((c) => `${c.txid}:${c.vout}`),
+        to,
+        tsdUnits: args.tsdUnits,
+        recipientSats: Number(made.send),
+        feeSats,
+        remainingInputs,
       };
     }
     const shortfall = floor - feeSats;
@@ -157,4 +222,14 @@ export function buildPocketSweep(args: {
     feeSats += shortfall;
     bumped += shortfall;
   }
+}
+
+/**
+ * Plan and sign in one call, for callers that already hold the owner's
+ * approval. Kept for the tests of the signed transaction's shape.
+ */
+export function buildPocketSweep(args: SweepArgs & { node: BIP32Interface }): { kind: "built"; built: BuiltSweep } | Exclude<SweepPlan, { kind: "planned" }> {
+  const plan = planPocketSweep(args);
+  if (plan.kind !== "planned") return plan;
+  return { kind: "built", built: signPocketSweep(args) };
 }

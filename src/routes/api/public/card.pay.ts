@@ -1,8 +1,17 @@
 /**
  * NectarPay → tap-card payment. Signed with HME_ECOSYSTEM:
  *   x-hme-timestamp: unix seconds, x-hme-signature: hex HMAC-SHA256(`${ts}.${rawBody}`)
- * POST { card_uid, invoice_id, nonce, pin? } → { status: paid|pin_required|approval_required|declined|failed, ... }
+ * POST { card_uid, invoice_id, nonce, pin? } → { status: paid|sending|pin_required|approval_required|declined|failed, ... }
  * GET ?id=<payment_id> (signature over `${ts}.${id}`) → current status.
+ *
+ * Settlement contract (audit HME-NFC-009): "paid" is reported only once the
+ * token layer has confirmed that exactly this transfer moved the TSD
+ * (`settlement: "tsd_settled"`). A transaction the TXC network accepted but
+ * the token layer has not yet judged is "sending" with
+ * `settlement: "txc_accepted"` and the txid; poll GET until it settles. A
+ * transfer the token layer refused is "failed" with `settlement: "tsd_rejected"`.
+ * Set CARD_PAID_ON_TXC_ACCEPT=1 to keep the earlier contract (paid on TXC
+ * acceptance) for a partner that has not moved yet.
  */
 import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
@@ -20,6 +29,17 @@ const body = z.object({
 
 const json = (b: unknown, status = 200) =>
   Response.json(b, { status, headers: { "Cache-Control": "no-store" } });
+
+type Settled = { status: string; txid?: string | null; reason?: string | null; settlement?: string };
+
+/** The status the merchant sees for a payment the TXC network accepted, by what the token layer has said. */
+function merchantStatus(r: Settled): Settled {
+  if (r.status !== "paid") return r;
+  if (process.env["CARD_PAID_ON_TXC_ACCEPT"] === "1") return r;
+  if (r.settlement === "tsd_settled") return r;
+  if (r.settlement === "tsd_rejected") return { ...r, status: "failed", reason: r.reason ?? "The token layer did not accept the TSD transfer." };
+  return { ...r, status: "sending", settlement: "txc_accepted", reason: "The TXC network accepted the payment; the TSD settles once it is in a block." };
+}
 
 export const Route = createFileRoute("/api/public/card/pay")({
   server: {
@@ -39,12 +59,16 @@ export const Route = createFileRoute("/api/public/card/pay")({
         const db = await s.admin();
         const { data: p } = await db
           .from("nfc_card_payments")
-          .select("id, status, txid, reason, created_at, attempt_at, tsd_valid, card_id, pay_to, amount_units")
+          .select("id, status, txid, reason, created_at, attempt_at, attempt_token, tsd_valid, card_id, pay_to, amount_units")
           .eq("id", id)
           .maybeSingle();
         if (!p) return json({ error: "not found" }, 404);
         if (p.status === "pending" && p.txid) {
           const result = await s.executePayment(id); // exact-tx read only, never signs again
+          if (result.status === "paid") {
+            const settlement = await s.settlementOf({ ...p, status: "paid", txid: result.txid ?? p.txid }, db);
+            return json(merchantStatus({ status: "paid", txid: result.txid, reason: result.reason, settlement }));
+          }
           return json({ status: result.status, txid: result.txid, reason: result.reason, settlement: result.settlement });
         }
         if (p.status === "pending") {
@@ -53,7 +77,7 @@ export const Route = createFileRoute("/api/public/card/pay")({
           if (released) return json(released);
         }
         if (p.status === "paid")
-          return json({ status: "paid", txid: p.txid, reason: p.reason, settlement: await s.settlementOf(p, db) });
+          return json(merchantStatus({ status: "paid", txid: p.txid, reason: p.reason, settlement: await s.settlementOf(p, db) }));
         let status =
           p.status === "approval"
             ? "approval_required"
@@ -141,6 +165,7 @@ export const Route = createFileRoute("/api/public/card/pay")({
             pay_to: inv.address,
             amount_units: Number(inv.units),
             usd: inv.usd,
+            invoice_nonce: b.nonce,
             status: "pending",
           })
           .select("id, status")
@@ -186,11 +211,11 @@ export const Route = createFileRoute("/api/public/card/pay")({
             void s
               .tg("sendMessage", {
                 chat_id,
-                text: `💳 ${card.label}: paid ${s.fmtUsd(inv.usd)} at ${inv.merchant}.`,
+                text: `💳 ${card.label}: sent ${s.fmtUsd(inv.usd)} at ${inv.merchant}. The TSD settles once the network confirms it.`,
               })
               .catch(() => null);
         }
-        return json({ ...r, payment_id: pay.id, usd: inv.usd });
+        return json({ ...merchantStatus(r), payment_id: pay.id, usd: inv.usd });
       },
     },
   },

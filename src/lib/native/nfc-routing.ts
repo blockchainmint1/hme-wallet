@@ -91,18 +91,23 @@ export async function programCardRouting(
   onStage: (stage: "read" | "write" | "verify") => void,
   ReaderType = browserReader(),
   timeoutMs = 30_000,
+  /** The caller's own cancellation (leaving the page, the wallet locking): stops before any write. */
+  cancel?: AbortSignal,
 ): Promise<void> {
   if (!ReaderType) throw new Error("Card programming needs Android Chrome with NFC turned on");
+  if (cancel?.aborted) throw new Error("Programming cancelled — nothing was written");
   const url = cardRoutingUrl(cardId);
   const reader = new ReaderType();
   const session = new AbortController();
   const timer = setTimeout(() => session.abort(), timeoutMs);
+  const onCancel = () => session.abort();
+  cancel?.addEventListener("abort", onCancel, { once: true });
   let uid = "";
   try {
     onStage("read");
     await new Promise<void>((resolve, reject) => {
       const fail = (e: unknown) => reject(e instanceof Error ? e : new Error("Couldn't read this card"));
-      const onAbort = () => fail(new Error("No card detected — try again"));
+      const onAbort = () => fail(cancel?.aborted ? new Error("Programming cancelled — nothing was written") : new Error("No card detected — try again"));
       session.signal.addEventListener("abort", onAbort, { once: true });
       reader.onreadingerror = () => fail(new Error("Couldn't read this card"));
       reader.onreading = (event) => {
@@ -110,6 +115,8 @@ export async function programCardRouting(
         void (async () => {
           uid = normalizeUid(event.serialNumber ?? "");
           if (!uid || !(await confirmUid(uid))) throw new Error("This is not the linked card — nothing was written");
+          // The caller may have left while the server was asked: nothing is written then.
+          if (session.signal.aborted) throw new Error("Programming cancelled — nothing was written");
           onStage("write");
           // Still inside this reading, scan still open: the write goes to the tag in range now.
           await reader.write({ records: [{ recordType: "url", data: url }] }, { overwrite: true, signal: session.signal });
@@ -119,10 +126,13 @@ export async function programCardRouting(
     });
   } finally {
     clearTimeout(timer);
+    cancel?.removeEventListener("abort", onCancel);
     session.abort();
   }
   const verify = new AbortController();
   const verifyTimer = setTimeout(() => verify.abort(), timeoutMs);
+  const onCancelVerify = () => verify.abort();
+  cancel?.addEventListener("abort", onCancelVerify, { once: true });
   try {
     onStage("verify");
     const event = await read(new ReaderType(), verify.signal);
@@ -135,6 +145,7 @@ export async function programCardRouting(
     if (!urls.includes(url)) throw new Error("Card address wasn't verified — tap it again to program it");
   } finally {
     clearTimeout(verifyTimer);
+    cancel?.removeEventListener("abort", onCancelVerify);
     verify.abort();
   }
 }

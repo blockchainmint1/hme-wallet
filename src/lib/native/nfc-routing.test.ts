@@ -92,3 +92,25 @@ describe("card web address on the tag", () => {
     await expect(programCardRouting(ID, async () => true, vi.fn(), undefined)).rejects.toThrow("Android Chrome");
   });
 });
+
+describe("cancelling while programming (audit HME-NFC-011)", () => {
+  it("a cancel that arrives while the server is being asked stops before anything is written", async () => {
+    const { FakeReader, write } = fakeReaders();
+    const cancel = new AbortController();
+    const confirm = vi.fn(async () => {
+      cancel.abort(); // the page is left while the server is answering
+      return true;
+    });
+    await expect(programCardRouting(ID, confirm, vi.fn(), FakeReader, 30_000, cancel.signal)).rejects.toThrow("cancelled");
+    expect(write).not.toHaveBeenCalled();
+  });
+  it("an already-cancelled call does nothing at all", async () => {
+    const { FakeReader, write } = fakeReaders();
+    const cancel = new AbortController();
+    cancel.abort();
+    const confirm = vi.fn(async () => true);
+    await expect(programCardRouting(ID, confirm, vi.fn(), FakeReader, 30_000, cancel.signal)).rejects.toThrow("cancelled");
+    expect(confirm).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+});
